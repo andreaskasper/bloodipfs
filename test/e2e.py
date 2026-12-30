@@ -319,15 +319,32 @@ def gateway(root, files):
     print("hostile input: ok")
 
 
+# A record by Kubo that was valid for fifteen seconds in December 2026.
+EXPIRED_NAME = "k51qzi5uqu5dhmkl9sjb2mkoiupbjrij6f1v2dfvkfyivwvq33bijppwh69pfx"
+EXPIRED = bytes.fromhex("0a0e2f697066732f6261666b71616161124086d5d1894d4e7cf7990687687cce6e83df666a4b6450e6d10e41113ee0ac20b914477c4c45d81f7746dd1149c0a9381d4d793485b37b6e95a9644a0ee8e8290d1800221e323032362d31322d33305432323a32313a33302e3030303033303132385a28013080f092cbdd084240f3aef6356299fdcb2624e35ea48752d8db53d92a83a21bee24ff2f8358a46ca7066730f334a0f4540dea47b51830674646a4c2fddb5e6d39233cfbe9e170300e4a64a56354544c1b00000045d964b8006556616c75654e2f697066732f6261666b716161616853657175656e6365016856616c6964697479581e323032362d31322d33305432323a32313a33302e3030303033303132385a6c56616c69646974795479706500")
+
+
 def names():
     """A site moves on: a name service of our own points first to one version, then to the next."""
-    links = {}
+    links, records, down = {}, {EXPIRED_NAME: EXPIRED}, []
 
     class Dns(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path.startswith("/routing/v1/ipns/"):
+                return self.reply(records.get(self.path.split("/")[-1], b"delegate error: routing: not found\n"))
             name = parse_qs(urlsplit(self.path).query)["name"][0]
             body = json.dumps({"Answer": [{"type": 16, "data": f'"dnslink={links[name]}"'}] if name in links else []}).encode()
-            self.send_response(200)
+            self.reply(body)
+
+        def do_PUT(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            assert self.headers["Content-Type"] == "application/vnd.ipfs.ipns-record"
+            if not down:
+                records[self.path.split("/")[-1]] = body
+            self.reply(b"", 503 if down else 200)
+
+        def reply(self, body, status=200):
+            self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -374,6 +391,39 @@ def names():
         assert run("pin", "ls", repo="author").decode().split("\n")[:2] == [f"{versions[0]}", f"{versions[1]} /ipns/mine.test"]
         time.sleep(1)
         assert get(source, "/", Host="mine.test")[2] == b"<h1>version 2"
+        # Names of our own.
+        os.environ["BIPFS_ROUTERS"] = f"http://127.0.0.1:{dns.server_port}"
+        assert "expired" in run("resolve", EXPIRED_NAME, ok=False)
+        me = run("key", "new", "blog", repo="author").decode().strip()
+        assert "not know" in run("resolve", me, ok=False) and "already" in run("key", "new", "blog", repo="author", ok=False)
+        run("key", "new", "../x", repo="author", ok=False)
+        assert run("publish", "--key", "blog", versions[0], repo="author").decode() == f"published /ipns/{me} -> /ipfs/{versions[0]}\n"
+        assert run("resolve", me).decode() == f"/ipfs/{versions[0]}\n"
+        old = records[me]
+        run("publish", "--key", "blog", versions[1], repo="author")
+        assert run("resolve", me).decode() == f"/ipfs/{versions[1]}\n" and records[me] != old
+        assert f"{me} blog /ipfs/{versions[1]}\n" in run("key", "ls", repo="author").decode()
+        time.sleep(1)
+        assert get(source, f"/ipns/{me}/")[2] == b"<h1>version 2"
+        # Somebody swaps the record for one with another key's signature.
+        records[me] = EXPIRED
+        assert "signature" in run("resolve", me, ok=False)
+        # A running node renews what is getting old, and tries again if that fails.
+        state = f"{TMP}/author/ipns/blog"
+        lines = open(state).read().split("\n")
+        open(state, "w").write("\n".join([lines[0], lines[1], str(int(lines[2]) - 13 * 3600), ""]))
+        records.clear()
+        fresh, _ = serve("author", BIPFS_ROUTERS=os.environ["BIPFS_ROUTERS"])
+        for _ in range(50):
+            if me in records:
+                break
+            time.sleep(0.1)
+        assert run("resolve", me).decode() == f"/ipfs/{versions[1]}\n"
+        fresh.terminate()
+        assert fresh.wait(5) == 0
+        down.append(1)
+        assert "503" in run("publish", "--key", "blog", versions[0], repo="author", ok=False)
+        run("publish", "--stop", "--key", "blog", repo="author")
     finally:
         for k in ("BIPFS_DNS", "BIPFS_ROUTERS", "BIPFS_GATEWAYS"):
             del os.environ[k]
@@ -434,6 +484,8 @@ def handshakes():
     assert raw(at, b"\x13/multistream/1.0.0\n\x05/tls\n", 0.3).endswith(b"\x03na\n")
     for i in range(300):
         raw(at, rng.choice([b"", mss, mss + b"\x00\x20", mss + b"\x00\x20" + rng.randbytes(32)]) + rng.randbytes(rng.randrange(1, 300)), 0.02)
+    # The event loops add up their numbers twice a second.
+    time.sleep(1.2)
     m = get(gw, "/metrics")[2].decode()
     assert "bloodipfs_peers_accepted_total 302" in m, m
     node.terminate()

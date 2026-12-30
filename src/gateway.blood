@@ -33,6 +33,7 @@ pub struct CarWriter {
 @derive(Copy, Eq, Show)
 pub enum Scope { Block, Entity, All }
 
+@derive(Copy)
 pub struct Counters {
     pub raw: u64 = 0,
     pub car: u64 = 0,
@@ -49,10 +50,43 @@ pub struct Counters {
     pub open: u64 = 0,
 }
 
-pub struct Gateway { options: GatewayOptions, counters: Counters, started_s: u64, now_s: u64, peers: PeerCounters, refreshed_ms: u64, id: Identity,
+/// The counters of all event loops. Each adds its own before anybody looks, so totals never go back.
+pub struct Tally { gateway: Counters, peers: PeerCounters }
+
+pub fn Tally.of(all: Vec<Tally>) -> Tally {
+    let c = Counters {}
+    let p = PeerCounters {}
+    for t in all {
+        c.raw += t.gateway.raw
+        c.car += t.gateway.car
+        c.file += t.gateway.file
+        c.folder += t.gateway.folder
+        c.other += t.gateway.other
+        c.ok += t.gateway.ok
+        c.client_errors += t.gateway.client_errors
+        c.server_errors += t.gateway.server_errors
+        c.bytes_sent += t.gateway.bytes_sent
+        c.aborted += t.gateway.aborted
+        c.accepted += t.gateway.accepted
+        c.refused += t.gateway.refused
+        c.open += t.gateway.open
+        p.open += t.peers.open
+        p.accepted += t.peers.accepted
+        p.failed += t.peers.failed
+        p.blocks_sent += t.peers.blocks_sent
+        p.bytes_sent += t.peers.bytes_sent
+        p.wants += t.peers.wants
+    }
+    Tally { gateway: c, peers: p }
+}
+
+pub struct Gateway {
+    /// Which of the event loops this is.
+    number: u64, options: GatewayOptions, counters: Counters, started_s: u64, now_s: u64, peers: PeerCounters, refreshed_ms: u64, id: Identity,
     /// Pins with a name like `/ipns/example.com`, by the part behind `/ipns/`, and when they were read.
     names: Vec<(str, Cid)>, names_seen: i64 }
 
+@derive(Copy)
 pub struct PeerCounters {
     pub open: u64 = 0,
     pub accepted: u64 = 0,
@@ -175,7 +209,7 @@ priv fn Gateway.named(g: Gateway, name: [u8]) -> Option<Cid> {
 }
 
 /// Writes the head of an answer to `out` and returns what has to follow it.
-pub fn respond(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: std.bytes.Bytes) -> Body needs { std.sys.Fs, std.sys.Random } {
+pub fn respond(mut g: Gateway, store: Store, tallies: std.sync.Mutex<Vec<Tally>>, buf: [u8], req: Request, mut out: std.bytes.Bytes) -> Body needs { std.sys.Fs, std.sys.Random } {
     let head_only: bool = req.method is .Head
     let ka: bool = req.keep_alive
     let path: [u8] = slice_of(buf, req.path)
@@ -205,7 +239,7 @@ pub fn respond(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
     if !std.bytes.starts_with(inner, b"/ipfs/") {
         g.counters.other += 1
         let text: str = "text/plain; charset=utf-8"
-        if std.bytes.eq(path, b"/metrics") { plain(mut g, mut out, 200, ka, head_only, METRICS_TYPE, "", render_metrics(g, store)) }
+        if std.bytes.eq(path, b"/metrics") { plain(mut g, mut out, 200, ka, head_only, METRICS_TYPE, "", render_metrics(g, store, g.report(tallies))) }
         else if std.bytes.eq(path, b"/health") { plain(mut g, mut out, 200, ka, head_only, text, "", b"ok\n") }
         else if std.bytes.eq(path, b"/") { plain(mut g, mut out, 200, ka, head_only, text, "", "bloodipfs $VERSION\n\nThis is an IPFS gateway: /ipfs/<cid>\n") }
         else if std.bytes.eq(path, b"/ipni/v1/ad/head") {
@@ -630,8 +664,20 @@ priv fn single(mut out: str, name: str, kind: str, help: str, value: u64) {
     out.push("bloodipfs_$name $value\n")
 }
 
-pub fn render_metrics(g: Gateway, store: Store) -> str {
-    let c = g.counters
+/// Adds this loop's counters to the common ones and returns the sum.
+pub fn Gateway.report(g: Gateway, tallies: std.sync.Mutex<Vec<Tally>>) -> Tally {
+    let own = g.counters
+    let peers = g.peers
+    let sum = Tally { gateway: own, peers }
+    tallies.with { mut all =>
+        all[g.number] = Tally { gateway: own, peers }
+        sum = Tally.of(all)
+    }
+    sum
+}
+
+pub fn render_metrics(g: Gateway, store: Store, t: Tally) -> str {
+    let c = t.gateway
     let out: str = ""
     family(mut out, "requests_total", "counter", "Gateway requests by what they asked for.")
     for r in [("raw", c.raw), ("car", c.car), ("file", c.file), ("folder", c.folder), ("other", c.other)] { out.push("bloodipfs_requests_total{kind=\"${r.0}\"} ${r.1}\n") }
@@ -642,12 +688,12 @@ pub fn render_metrics(g: Gateway, store: Store) -> str {
     single(mut out, "connections_accepted_total", "counter", "Gateway connections accepted.", c.accepted)
     single(mut out, "connections_refused_total", "counter", "Connections closed at the connection limit.", c.refused)
     single(mut out, "connections_open", "gauge", "Gateway connections currently open.", c.open)
-    single(mut out, "peers_connected", "gauge", "Peers connected over libp2p.", g.peers.open)
-    single(mut out, "peers_accepted_total", "counter", "Peer connections accepted.", g.peers.accepted)
-    single(mut out, "peers_failed_total", "counter", "Peer connections dropped because of a protocol error.", g.peers.failed)
-    single(mut out, "bitswap_wants_total", "counter", "Blocks peers asked for.", g.peers.wants)
-    single(mut out, "bitswap_blocks_sent_total", "counter", "Blocks sent to peers.", g.peers.blocks_sent)
-    single(mut out, "bitswap_sent_bytes_total", "counter", "Block bytes sent to peers.", g.peers.bytes_sent)
+    single(mut out, "peers_connected", "gauge", "Peers connected over libp2p.", t.peers.open)
+    single(mut out, "peers_accepted_total", "counter", "Peer connections accepted.", t.peers.accepted)
+    single(mut out, "peers_failed_total", "counter", "Peer connections dropped because of a protocol error.", t.peers.failed)
+    single(mut out, "bitswap_wants_total", "counter", "Blocks peers asked for.", t.peers.wants)
+    single(mut out, "bitswap_blocks_sent_total", "counter", "Blocks sent to peers.", t.peers.blocks_sent)
+    single(mut out, "bitswap_sent_bytes_total", "counter", "Block bytes sent to peers.", t.peers.bytes_sent)
     single(mut out, "blocks", "gauge", "Blocks in the repository.", store.count())
     single(mut out, "repository_bytes", "gauge", "Size of all packs.", store.disk_size())
     single(mut out, "uptime_seconds", "gauge", "Seconds since the node started.", g.now_s - g.started_s)

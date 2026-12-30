@@ -47,6 +47,8 @@ pub struct NodeOptions {
     pub trustless: bool = false,
     pub max_conns: u64 = 1_000,
     pub max_peers: u64 = 256,
+    /// Event loops for the gateway.
+    pub threads: u64 = 1,
 }
 
 priv struct Loop {
@@ -58,6 +60,8 @@ priv struct Loop {
     free_peers: Vec<u64>,
     max_peers: u64,
     scratch: std.bytes.Bytes,
+    /// Connections to accept in one go. Few, if other loops could take the next one.
+    accept_most: u64,
     g: Gateway,
 }
 
@@ -71,34 +75,43 @@ priv fn hint(fd: i32, level: i32, name: i32, value: i32) needs { std.os.Libc } {
     let _ = std.os.Libc.setsockopt(fd, level, name, std.os.SockOpt { value }, 4u32) catch { std.os.Errno { .. } => 0i32 }
 }
 
-/// Serves until one of `signals` arrives.
-pub fn serve(mut store: Store, options: NodeOptions, move id: Identity, signals: std.sys.SignalWatcher, now_s: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys }
+/// Opens a listening socket, or returns -1 if there should be none.
+pub fn listen_on(at: Option<std.sys.SocketAddr>, backlog: i32) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(a) = at else { return -1 }
+    let raw: i32 = std.os.into_raw(move std.sys.Net.listen(a, std.sys.ListenOptions { backlog })?)
+    errdefer close_raw(raw)
+    lend(raw) { fd => std.sys.Net.set_nonblocking(fd, true)? }
+    raw
+}
+
+/// What the event loops of a node have in common. All of them accept from the same socket: whoever is
+/// free first gets the next connection. Only the first one speaks to peers and hears signals.
+pub struct Shared {
+    gateway: i32,
+    swarm: i32,
+    loops: u64,
+    stop: std.sync.Atomic<bool>,
+    tallies: std.sync.Mutex<Vec<Tally>>,
+}
+
+pub fn Shared.close(move s: Shared) { let _ = std.sync.Mutex.into_inner(move s.tallies) }
+
+/// Serves until `heard` reports a signal, or until another loop says so.
+pub fn serve(mut store: Store, number: u64, common: Shared, options: NodeOptions, move id: Identity, heard: || -> bool, now_s: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys }
     fails { std.sys.IoError, RepoError } {
     let l = Loop {
-        poll: std.sys.Poll.open()?, clients: [], free: [], max_conns: options.max_conns, peers: [], free_peers: [],
-        max_peers: options.max_peers, scratch: std.bytes.Bytes.with_capacity(65_536),
+        poll: std.sys.Poll.open()?, clients: [], free: [], max_conns: std.num.max<u64>(options.max_conns / common.loops, 1), peers: [], free_peers: [],
+        max_peers: options.max_peers, scratch: std.bytes.Bytes.with_capacity(65_536), accept_most: if common.loops == 1 { ACCEPT_BATCH } else { 2 },
         g: Gateway {
-            options: GatewayOptions { trustless: options.trustless }, counters: Counters {}, started_s: now_s, now_s, peers: PeerCounters {}, refreshed_ms: 0, id: move id, names: [], names_seen: 0,
+            number, options: GatewayOptions { trustless: options.trustless }, counters: Counters {}, started_s: now_s, now_s, peers: PeerCounters {}, refreshed_ms: 0, id: move id, names: [], names_seen: 0,
         },
     }
     defer l.close_all()
-    let gateway: i32 = -1
-    if options.gateway is .Some(a) {
-        gateway = std.os.into_raw(move std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 4096 })?)
-        lend(gateway) { fd => std.sys.Net.set_nonblocking(fd, true)? }
-        std.sys.Poll.register(mut l.poll, gateway, std.sys.Token { raw: GATEWAY_TOKEN }, std.sys.Interest.of(.Readable))?
-        std.sys.Stdio.eprintln("bloodipfs: gateway on http://${a.text()}/ipfs/")
-    }
-    defer if gateway >= 0 { close_raw(gateway) }
-    let swarm: i32 = -1
-    if options.swarm is .Some(a) {
-        swarm = std.os.into_raw(move std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 1024 })?)
-        lend(swarm) { fd => std.sys.Net.set_nonblocking(fd, true)? }
-        std.sys.Poll.register(mut l.poll, swarm, std.sys.Token { raw: SWARM_TOKEN }, std.sys.Interest.of(.Readable))?
-        std.sys.Stdio.eprintln("bloodipfs: peers on /${if a.is_v4() { "ip4" } else { "ip6" }}/${a.ip()}/tcp/${a.port()}/p2p/${l.g.id.peer_id()}")
-    }
-    defer if swarm >= 0 { close_raw(swarm) }
+    let gateway: i32 = common.gateway
+    if gateway >= 0 { std.sys.Poll.register(mut l.poll, gateway, std.sys.Token { raw: GATEWAY_TOKEN }, std.sys.Interest.of(.Readable))? }
+    let swarm: i32 = if number == 0 { common.swarm } else { -1 }
+    if swarm >= 0 { std.sys.Poll.register(mut l.poll, swarm, std.sys.Token { raw: SWARM_TOKEN }, std.sys.Interest.of(.Readable))? }
     let ready: Vec<std.sys.PollEvent> = []
     let checked_ms: u64 = 0
     while true {
@@ -117,11 +130,16 @@ pub fn serve(mut store: Store, options: NodeOptions, move id: Identity, signals:
             if ev.token.raw == GATEWAY_TOKEN { l.accept(gateway, now_ms) }
             else if ev.token.raw == SWARM_TOKEN { l.accept_peers(swarm, now_ms) }
             else if ev.token.raw & PEER_BIT != 0 { l.on_peer(store, ev, now_ms) }
-            else { l.on_event(store, ev, now_ms) }
+            else { l.on_event(store, common, ev, now_ms) }
         }
         if now_ms >= checked_ms + WAIT_MS {
             checked_ms = now_ms
-            if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+            let _ = l.g.report(common.tallies)
+            if common.stop.load(.Acquire) { return }
+            if heard() {
+                common.stop.store(true, .Release)
+                return
+            }
             l.drop_overdue(now_ms)
             if store.has_retired() && l.clients.all({ c => !c.open || c.span is .None }) { store.close_retired() }
         }
@@ -146,7 +164,7 @@ pub fn accept_one(listener: i32) -> Option<i32> needs { std.sys.Clock, NodeSys }
 }
 
 priv fn Loop.accept(mut l: Loop, listener: i32, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, NodeSys } {
-    for _ in 0..ACCEPT_BATCH {
+    for _ in 0..l.accept_most {
         let .Some(fd) = accept_one(listener) else { return }
         if l.g.counters.open >= l.max_conns {
             l.g.counters.refused += 1
@@ -185,12 +203,12 @@ priv fn Loop.drop(mut l: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     l.g.counters.open -= 1
 }
 
-priv fn Loop.on_event(mut l: Loop, store: Store, ev: std.sys.PollEvent, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } {
+priv fn Loop.on_event(mut l: Loop, store: Store, common: Shared, ev: std.sys.PollEvent, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } {
     let slot: u64 = ev.token.raw & 0xffff_ffff
     if slot >= l.clients.len() || !l.clients[slot].open || token_of(slot, l.clients[slot].gen).raw != ev.token.raw { return }
     let was_writing: bool = l.clients[slot].is_busy()
     let sent: u64 = l.g.counters.bytes_sent
-    let turn: Turn = if ev.error { .Close } else { l.clients[slot].turn(mut l.g, store, !was_writing) }
+    let turn: Turn = if ev.error { .Close } else { l.clients[slot].turn(mut l.g, store, common.tallies, !was_writing) }
     if turn is .Close {
         l.drop(slot)
         return
@@ -206,7 +224,7 @@ priv fn Loop.on_event(mut l: Loop, store: Store, ev: std.sys.PollEvent, now_ms: 
 priv fn Client.is_busy(c: Client) -> bool { c.tx.len() > 0 || c.span is .Some(_) || !(c.body is .Done) }
 
 /// Reads if there is nothing to send, answers what is complete, and sends what the socket takes.
-priv fn Client.turn(mut c: Client, mut g: Gateway, store: Store, may_read: bool) -> Turn needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+priv fn Client.turn(mut c: Client, mut g: Gateway, store: Store, tallies: std.sync.Mutex<Vec<Tally>>, may_read: bool) -> Turn needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
     if may_read {
         let r: Result<u64, std.sys.IoError> = lend(c.fd) { fd => try std.sys.Net.recv_upto(fd, mut c.rx, 16_384) }
         match r {
@@ -261,7 +279,7 @@ priv fn Client.turn(mut c: Client, mut g: Gateway, store: Store, may_read: bool)
                 let head = std.bytes.Bytes.with_capacity(req.end)
                 head.push_bytes(c.rx.view_range(0, req.end))
                 c.rx.consume(req.end)
-                c.body = respond(mut g, store, head, req, mut c.tx)
+                c.body = respond(mut g, store, tallies, head, req, mut c.tx)
                 c.closing = !req.keep_alive || (c.body is .Car(_) && req.old)
             },
         }

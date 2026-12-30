@@ -1,0 +1,19 @@
+namespace bloodipfs
+
+test "records of our own pass our own check" {
+    let seed: [u8; 32] = [7u8; 32]
+    let id = Identity { seed, public: std.crypto.ed25519_public(seed), addresses: [] }
+    let .Some(key) = name_key(id.ipns_name()) else { assert false; return }
+    let path = "/ipfs/bafkqaaa"
+    for n in [0u64, 23, 24, 255, 256, 65_536, 4_294_967_296] {
+        let rec = make_record(id, path, n, 2_000_000_000_000_000_000)
+        assert read_record(rec, key, 1_999_999_999)? == path && sequence_of(rec)? == n
+        assert (try read_record(rec, key, 2_000_000_001)).is_err()
+        for i in 0..rec.len() {
+            let bad = rec.view_of().to_vec()
+            bad[i] ^= 4u8
+            assert (try read_record(bad, key, 0)).is_err()
+        }
+    }
+    for bad in ["", "a/b", "..", "a.b", "a b"] { assert !is_key_name(bad) }
+}

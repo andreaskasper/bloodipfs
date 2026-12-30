@@ -22,6 +22,9 @@ Network
   fetch CID|NAME [--peer ADDRESS]      bring a CID, or what a name points to, here and pin it
       --replace   release what the name pointed to before
   resolve NAME...                      show what a domain or an IPNS name points to
+  publish [--key NAME] [--replace] CID point a name of your own to a CID; `serve` keeps it alive
+      --renew   send all names again      --stop   let a name run out
+  key new NAME | key ls                make and list keys, each of which is a name
   announce [--remove] [CID...]         tell the network that this node has its pins, or these CIDs
   id                                   show this node's identity
 

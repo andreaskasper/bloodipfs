@@ -11,8 +11,10 @@ pub struct Identity {
 }
 
 /// Reads the key of a repository, or makes one.
-pub fn load_identity(dir: str) -> Identity needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno, RepoError } {
-    let path: str = "$dir/identity"
+pub fn load_identity(dir: str) -> Identity needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno, RepoError } { load_key("$dir/identity")? }
+
+/// Reads the key in a file, or makes one.
+pub fn load_key(path: str) -> Identity needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno, RepoError } {
     if !std.sys.Fs.exists(path)? {
         let seed: [u8; 32] = std.crypto.ed25519_keygen()?
         // Only for its owner from the first byte on.

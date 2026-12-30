@@ -3,7 +3,7 @@
 namespace bloodipfs
 
 /// Records are small; anything larger is not one.
-priv const MAX_RECORD: u64 = 10_240
+pub const MAX_RECORD: u64 = 10_240
 /// How many names may lead to one another.
 priv const MAX_STEPS: u64 = 8
 
@@ -157,11 +157,16 @@ priv fn look_up(name: str, from: NameSources) -> str needs { http.Client, std.sy
             let host: str = r.clone()
             match ask("$r/routing/v1/ipns/${name_text(key)}", "application/vnd.ipfs.ipns-record") {
                 .Ok(b) => {
+                    // Routers say "not found" with a status of 200 and a line of text.
+                    if b.len() > 0 && b.all({ c => c == '\n' || (c >= 32u8 && c < 127u8) }) {
+                        why.push("\n  $host: does not know the name")
+                        continue
+                    }
                     if b.len() > MAX_RECORD {
                         why.push("\n  $host: answers with something else")
                         continue
                     }
-                    let now: i64 = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+                    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
                     return read_record(b, key, now) catch { Corrupt { what } => {
                         why.push("\n  $host: $what")
                         continue

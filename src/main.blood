@@ -17,7 +17,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     match cmd {
         "help" | "--help" | "-h" => { std.sys.Stdio.write_out(HELP)?; return 0 },
         "version" | "--version" => { std.sys.Stdio.write_out("bloodipfs $VERSION\n")?; return 0 },
-        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" | "resolve" => {},
+        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" | "resolve" | "publish" | "key" => {},
         _ => fail Usage { what: "unknown command $cmd" },
     }
     if cmd == "resolve" {
@@ -26,7 +26,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let dir = repo_dir()?
     // Reading from a repository that is not there is an error, writing to it creates it.
-    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "id" { init_repo(dir)? }
+    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "id" || cmd == "key" { init_repo(dir)? }
     let store = Store.open(dir)?
     defer store.close()
     match cmd {
@@ -39,8 +39,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         "car" => cmd_car(mut store, rest)?,
         "stat" => cmd_stat(store)?,
         "verify" => { if !cmd_verify(mut store, rest)? { return 1 } },
-        "serve" => cmd_serve(mut store)?,
+        "serve" => cmd_serve(mut store, name_sources())?,
         "fetch" => cmd_fetch(mut store, rest, sources(), name_sources(), load_identity(dir)?)?,
+        "publish" => cmd_publish(mut store, rest, name_sources())?,
+        "key" => cmd_key(store, rest)?,
         "announce" => cmd_announce(mut store, rest, load_identity(dir)?, setting("BIPFS_PUBLIC_URL", ""), urls("BIPFS_INDEXERS", "https://cid.contact"))?,
         "id" => std.sys.Stdio.write_out("${load_identity(dir)?.peer_id()}\n")?,
         "gc" => {
@@ -66,10 +68,10 @@ priv fn address(name: str, fallback: str) -> Option<std.sys.SocketAddr> needs { 
 }
 
 /// `serve` with its failure as text, as the tasks around it want no failures of their own.
-priv fn try_serve(mut store: Store, options: NodeOptions, move id: Identity, signals: std.sys.SignalWatcher, now: u64) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys } {
+priv fn try_serve(mut store: Store, number: u64, common: Shared, options: NodeOptions, move id: Identity, heard: || -> bool, now: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys } {
     try {
-        serve(mut store, options, move id, signals, now)?
+        serve(mut store, number, common, options, move id, heard, now)?
         .None
     } catch {
         RepoError { what } => .Some(what.clone()),
@@ -77,14 +79,35 @@ priv fn try_serve(mut store: Store, options: NodeOptions, move id: Identity, sig
     }
 }
 
-priv fn cmd_serve(mut store: Store)
-    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks }
+/// An event loop besides the first one, with its own view of the repository.
+priv fn helper_loop(number: u64, common: Shared, options: NodeOptions, dir: str, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys } {
+    let trouble: Option<str> = try {
+        let store = Store.open(dir)?
+        defer store.close()
+        try_serve(mut store, number, common, options, load_identity(dir)?, { => false }, now)
+    } catch {
+        RepoError { what } => .Some(what.clone()),
+        std.sys.IoError { path, kind } => .Some("$path: $kind"),
+        std.os.Errno { code } => .Some("system error $code"),
+    }
+    if trouble is .Some(what) { std.sys.Stdio.eprintln("bloodipfs: event loop $number: $what") }
+}
+
+priv fn cmd_serve(mut store: Store, names: NameSources)
+    needs { http.Client, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, RepoError, Usage } {
     let .Some(max) = parse_decimal(setting("BIPFS_MAX_CONNECTIONS", "1000")) else { fail Usage { what: "BIPFS_MAX_CONNECTIONS must be a number" } }
     let .Some(peers) = parse_decimal(setting("BIPFS_MAX_PEERS", "256")) else { fail Usage { what: "BIPFS_MAX_PEERS must be a number" } }
+    let threads: u64 = std.num.clamp<u64>(std.tasks.Tasks.width(), 1, 4)
+    if setting("BIPFS_THREADS", "") != "" {
+        let .Some(n) = parse_decimal(setting("BIPFS_THREADS", "")) else { fail Usage { what: "BIPFS_THREADS must be a number" } }
+        if n == 0 || n > 64 { fail Usage { what: "BIPFS_THREADS must be between 1 and 64" } }
+        threads = n
+    }
     let options = NodeOptions {
         gateway: address("BIPFS_GATEWAY", "127.0.0.1:8080")?, swarm: address("BIPFS_SWARM", "127.0.0.1:4001")?, trustless: setting("BIPFS_TRUSTLESS", "0") == "1", max_conns: max,
-        max_peers: peers,
+        max_peers: peers, threads,
     }
     let id = load_identity(store.dir)?
     for a in setting("BIPFS_PUBLIC_SWARM", "").split(",") {
@@ -100,27 +123,48 @@ priv fn cmd_serve(mut store: Store)
     // Before any other thread exists, so that all of them leave these signals to the event loop.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let api: i32 = -1
-    if address("BIPFS_API", "127.0.0.1:5001")? is .Some(a) {
-        api = std.os.into_raw(move std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 64 })?)
-        lend(api) { fd => std.sys.Net.set_nonblocking(fd, true)? }
+    let api_at = address("BIPFS_API", "127.0.0.1:5001")?
+    let api: i32 = listen_on(api_at, 64)?
+    defer if api >= 0 { close_raw(api) }
+    let gateway: i32 = listen_on(options.gateway, 4096)?
+    defer if gateway >= 0 { close_raw(gateway) }
+    let swarm: i32 = listen_on(options.swarm, 1024)?
+    defer if swarm >= 0 { close_raw(swarm) }
+    if options.gateway is .Some(a) { std.sys.Stdio.eprintln("bloodipfs: gateway on http://${a.text()}/ipfs/") }
+    if options.swarm is .Some(a) { std.sys.Stdio.eprintln("bloodipfs: peers on /${if a.is_v4() { "ip4" } else { "ip6" }}/${a.ip()}/tcp/${a.port()}/p2p/${id.peer_id()}") }
+    if api_at is .Some(a) {
         std.sys.Stdio.eprintln("bloodipfs: API on http://${a.text()}/api/v0/")
         let ip: str = a.ip().text()
         if !ip.starts_with("127.") && ip != "::1" {
             std.sys.Stdio.eprintln("bloodipfs: careful, everybody who reaches the API can add and unpin")
         }
     }
-    defer if api >= 0 { close_raw(api) }
     let dir: str = store.dir.clone()
     let own = load_identity(dir)?
     let now: u64 = std.sys.Clock.now() / 1_000_000_000
-    if api < 0 { return serve(mut store, options, move id, signals, now)? }
+    let tallies: Vec<Tally> = []
+    for _ in 0..threads { tallies.push(Tally { gateway: Counters {}, peers: PeerCounters {} }) }
+    let common = Shared { gateway, swarm, loops: threads, stop: std.sync.Atomic.new(false), tallies: std.sync.Mutex.new(move tallies) }
+    let trouble = run_node(mut store, common, options, move id, own, names, api, signals, now)
+    common.close()
+    if trouble is .Some(what) { fail RepoError { what: what.clone() } }
+}
+
+/// Everything a node does at the same time: event loops, the API, and renewing names.
+priv fn run_node(mut store: Store, common: Shared, options: NodeOptions, move id: Identity, own: Identity, names: NameSources, api: i32, signals: std.sys.SignalWatcher, now: u64) -> Option<str>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks } {
+    let dir: str = store.dir.clone()
     scope {
         // The API waits for slow clients and disks. The gateway should not.
-        let t = fork { serve_api(dir, api, own) }
-        let r = try_serve(mut store, options, move id, signals, now)
-        std.tasks.Task.cancel(move t)
-        if r is .Some(what) { fail RepoError { what: what.clone() } }
+        let a = fork { if api >= 0 { serve_api(dir, api, own) } }
+        let r = fork { renew_names(dir, names) }
+        let h = fork { std.tasks.for_n_unordered(common.loops - 1, 64, { i => helper_loop(i + 1, common, options, dir, now) }) }
+        let out = try_serve(mut store, 0, common, options, move id, { => (try std.sys.Signals.try_recv(signals)) is .Ok(s) && s is .Some(_) }, now)
+        common.stop.store(true, .Release)
+        std.tasks.Task.cancel(move a)
+        std.tasks.Task.cancel(move r)
+        std.tasks.Task.cancel(move h)
+        out
     }
 }
 

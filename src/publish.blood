@@ -1,0 +1,230 @@
+/// Names of one's own: IPNS records, signed with a key of this repository and handed to a delegated
+/// router, which passes them on to the network. They run out, so a node renews them.
+namespace bloodipfs
+
+/// How long a record counts, and after what time a running node renews it. The network itself
+/// forgets records after two days.
+priv const VALID_S: u64 = 7 * 86_400
+priv const RENEW_S: u64 = 12 * 3_600
+priv const RETRY_S: u64 = 600
+/// How long others may remember what a name points to.
+priv const TTL_NS: u64 = 300_000_000_000
+
+/// The usual name for the node's own key.
+priv const SELF: str = "self"
+
+/// What a key's name points to, as `ipns/<key>` in the repository says it.
+priv struct Published { path: str, sequence: u64, at_s: u64 }
+
+priv fn is_key_name(n: str) -> bool {
+    let b: [u8] = n
+    b.len > 0 && b.len <= 64 && b.all({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' })
+}
+
+priv fn key_path(dir: str, name: str) -> str { if name == SELF { "$dir/identity" } else { "$dir/keys/$name" } }
+
+/// `k51…`, the IPNS name of a key.
+pub fn Identity.ipns_name(id: Identity) -> str { name_text(peer_id_of(public_key_pb(id.public))) }
+
+/// The names of all keys, the node's own first.
+priv fn key_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made: Vec<str> = []
+    if std.sys.Fs.exists("$dir/keys")? { for e in std.sys.Fs.list("$dir/keys")? { if is_key_name(e.name) { made.push(e.name.clone()) } } }
+    made.sort()
+    let out: Vec<str> = [SELF.clone()]
+    for m in made { out.push(m.clone()) }
+    out
+}
+
+priv fn push_cbor(mut out: std.bytes.Bytes, major: u8, n: u64) {
+    let width: u64 = if n < 24 { 0 } else if n < 256 { 1 } else if n < 65_536 { 2 } else if n < 4_294_967_296 { 4 } else { 8 }
+    out.push_byte((major << 5) | (match width { 0 => n.to_u8(), 1 => 24u8, 2 => 25u8, 4 => 26u8, _ => 27u8 }))
+    for i in 0..width { out.push_byte(((n >> ((width - 1 - i) * 8)) & 255).to_u8()) }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, major: u8, t: [u8]) {
+    push_cbor(mut out, major, t.len)
+    out.push_bytes(t)
+}
+
+/// Writes and signs a record that says that `id`'s name points to `path` until `until_ns`.
+pub fn make_record(id: Identity, path: str, sequence: u64, until_ns: i64) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    // Keys in the order that dag-cbor wants: short ones first.
+    push_cbor(mut data, 5u8, 5)
+    push_text(mut data, 3u8, b"TTL")
+    push_cbor(mut data, 0u8, TTL_NS)
+    push_text(mut data, 3u8, b"Value")
+    push_text(mut data, 2u8, path)
+    push_text(mut data, 3u8, b"Sequence")
+    push_cbor(mut data, 0u8, sequence)
+    push_text(mut data, 3u8, b"Validity")
+    push_text(mut data, 2u8, std.time.format_rfc3339(std.time.Timestamp { ns: until_ns }))
+    push_text(mut data, 3u8, b"ValidityType")
+    push_cbor(mut data, 0u8, 0)
+    let signed = std.bytes.Bytes.new()
+    signed.push_str("ipns-signature:")
+    signed.push_bytes(data)
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, 0x42u8, id.sign(signed))
+    push_field(mut out, 0x4au8, data)
+    out
+}
+
+/// The sequence number in a record.
+priv fn sequence_of(rec: [u8]) -> u64 fails { Corrupt } {
+    let at: u64 = 0
+    while at < rec.len {
+        let f = next_field(rec, mut at)?
+        if f.num != 9 || !f.is_bytes { continue }
+        let data: [u8] = rec[f.from..f.to]
+        let i: u64 = 0
+        let (_, n) = cbor_head(data, mut i)?
+        for _ in 0..n {
+            let (_, len) = cbor_head(data, mut i)?
+            if len > data.len - i { fail Corrupt { what: "IPNS record" } }
+            let here: bool = std.bytes.eq(data[i..i + len], b"Sequence")
+            i += len
+            if here { return cbor_head(data, mut i)?.1 }
+            cbor_skip(data, mut i)?
+        }
+    }
+    0
+}
+
+priv fn read_published(dir: str, key: str) -> Option<Published> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read("$dir/ipns/$key")).ok()?
+    let l = std.text.from_utf8_lossy(text).lines()
+    if l.len() < 3 { return .None }
+    .Some(Published { path: l[0].clone(), sequence: parse_decimal(l[1])?, at_s: parse_decimal(l[2])? })
+}
+
+priv fn write_published(dir: str, key: str, p: Published) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/ipns")?
+    std.sys.Fs.write_durable("$dir/ipns/$key", "${p.path}\n${p.sequence}\n${p.at_s}\n", .Stable)?
+}
+
+/// Hands a record to the routers. One that takes it is enough.
+priv fn send_record(id: Identity, rec: [u8], routers: [str]) needs { http.Client } fails { RepoError } {
+    let why: str = ""
+    for r in routers {
+        let req = http.ClientRequest.put("$r/routing/v1/ipns/${id.ipns_name()}").with_timeout(http.ClientTimeout { total_ms: 90_000 }).with_bytes_body(rec.to_vec())
+        let typed = req.with_header("Content-Type", "application/vnd.ipfs.ipns-record") catch { _ => fail RepoError { what: "BIPFS_ROUTERS holds an address that is not valid" } }
+        match (try http.Client.execute(typed)) {
+            .Ok(resp) => {
+                if resp.status == 200u16 || resp.status == 204u16 { return }
+                why.push("\n  $r: status ${resp.status} ${std.text.from_utf8_lossy(resp.body.view_of()[0..std.num.min<u64>(200, resp.body.len())]).trim()}")
+            },
+            .Err(_) => why.push("\n  $r: cannot be reached"),
+        }
+    }
+    fail RepoError { what: "no router took the record$why" }
+}
+
+/// Signs and sends what `p` says, and remembers it.
+priv fn publish(dir: str, key: str, p: Published, routers: [str])
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, http.Client } fails { std.sys.IoError, std.os.Errno, RepoError } {
+    let id = load_key(key_path(dir, key))?
+    let now: u64 = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    send_record(id, make_record(id, p.path, p.sequence, ((now + VALID_S) * 1_000_000_000).to_i64()), routers)?
+    write_published(dir, key, Published { path: p.path.clone(), sequence: p.sequence, at_s: now })?
+}
+
+/// Runs beside the event loops and renews what was published, until the node ends.
+pub fn renew_names(dir: str, from: NameSources) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, http.Client, std.tasks.Tasks } {
+    let next_s: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+        let now: u64 = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        if now < next_s { continue }
+        next_s = now + 60
+        let keys = key_names(dir) catch { _ => continue }
+        for k in keys {
+            if read_published(dir, k) is .Some(p) {
+                if now < p.at_s + RENEW_S { continue }
+                try { publish(dir, k, p, from.routers)? } catch {
+                    RepoError { what } => std.sys.Stdio.eprintln("bloodipfs: renewing $k: $what"),
+                    std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("bloodipfs: renewing $k: $path: $kind"),
+                    std.os.Errno { code } => std.sys.Stdio.eprintln("bloodipfs: renewing $k: system error $code"),
+                }
+                // Whatever went wrong, it can wait a little.
+                next_s = now + RETRY_S
+            }
+        }
+    }
+}
+
+pub fn cmd_key(store: Store, args: [str]) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno, RepoError, Usage } {
+    let what: str = if args.len > 0 { args[0].clone() } else { "" }
+    match what {
+        "ls" if args.len == 1 => for k in key_names(store.dir)? {
+            let points: str = match read_published(store.dir, k) { .Some(p) => " ${p.path}", .None => "" }
+            std.sys.Stdio.write_out("${load_key(key_path(store.dir, k))?.ipns_name()} $k$points\n")?
+        },
+        "new" if args.len == 2 => {
+            if !is_key_name(args[1]) { fail Usage { what: "a key's name has letters, digits, - and _" } }
+            if key_names(store.dir)?.contains(args[1]) { fail RepoError { what: "there is a key ${args[1]} already" } }
+            std.sys.Fs.make_dir_all("${store.dir}/keys")?
+            std.sys.Stdio.write_out("${load_key(key_path(store.dir, args[1]))?.ipns_name()}\n")?
+        },
+        _ => fail Usage { what: "key new NAME or key ls" },
+    }
+}
+
+pub fn cmd_publish(mut store: Store, args: [str], from: NameSources)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, http.Client }
+    fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let key: str = SELF
+    let others: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] == "--key" && i + 1 < args.len {
+            key = args[i + 1].clone()
+            i += 1
+        } else { others.push(args[i].clone()) }
+        i += 1
+    }
+    let a = parse_args(others, ["--stop", "--renew", "--replace"])?
+    if !key_names(store.dir)?.contains(key) { fail RepoError { what: "there is no key $key; `bipfs key new $key` makes one" } }
+    let known = read_published(store.dir, key)
+    if a.has("--stop") {
+        if known is .None { fail RepoError { what: "nothing is published with the key $key" } }
+        std.sys.Fs.remove("${store.dir}/ipns/$key")?
+        std.sys.Stdio.write_out("no longer renewed; the network forgets it within ${VALID_S / 86_400} days\n")?
+        return
+    }
+    if from.routers.is_empty() { fail Usage { what: "publish needs a router in BIPFS_ROUTERS" } }
+    if a.has("--renew") {
+        let done: u64 = 0
+        for k in key_names(store.dir)? { if read_published(store.dir, k) is .Some(p) {
+            publish(store.dir, k, p, from.routers)?
+            std.sys.Stdio.write_out("renewed $k ${p.path}\n")?
+            done += 1
+        } }
+        if done == 0 { fail RepoError { what: "nothing is published yet" } }
+        return
+    }
+    if a.rest.len() != 1 { fail Usage { what: "publish needs one CID" } }
+    let c = target(store, a.rest[0])?
+    let id = load_key(key_path(store.dir, key))?
+    let path: str = "/ipfs/${c.text()}"
+    // Higher than everything the network may have seen, also from another copy of this key.
+    let sequence: u64 = match known { .Some(p) => if p.path == path { p.sequence } else { p.sequence + 1 }, .None => 0 }
+    for r in from.routers {
+        if ask("$r/routing/v1/ipns/${id.ipns_name()}", "application/vnd.ipfs.ipns-record") is .Ok(b) {
+            let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+            if b.len() <= MAX_RECORD && (try read_record(b, peer_id_of(public_key_pb(id.public)), now)) is .Ok(old) {
+                let there: u64 = sequence_of(b)?
+                sequence = std.num.max<u64>(sequence, if old == path { there } else { there + 1 })
+            }
+        }
+    }
+    publish(store.dir, key, Published { path, sequence, at_s: 0 }, from.routers)?
+    // This node's gateway should know its own names.
+    store.lock()?
+    let seen = new_seen()?
+    mark(store, c, mut seen)?
+    store.pin_as(c, "/ipns/${id.ipns_name()}", a.has("--replace"))?
+    store.unlock()?
+    std.sys.Stdio.write_out("published /ipns/${id.ipns_name()} -> /ipfs/${c.text()}\n")?
+}
