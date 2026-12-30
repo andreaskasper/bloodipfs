@@ -42,6 +42,23 @@ pub fn Store.pin(s: Store, c: Cid, name: str) needs { std.sys.Fs } fails { std.s
     s.write_pins(pins)?
 }
 
+/// Gives `c` a name that belongs to one pin only, like `/ipns/example.com`. What had it before stays
+/// pinned without a name, or goes if `replace` is set. The write lock must be held.
+pub fn Store.pin_as(s: Store, c: Cid, name: str, replace: bool) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let pins = s.pins()?
+    let clean: str = name.replace("\n", " ").replace("\r", " ")
+    if replace { pins.retain({ p => p.cid == c || p.name != clean }) }
+    let known: bool = false
+    for i in 0..pins.len() {
+        if pins[i].cid == c {
+            pins[i].name = clean.clone()
+            known = true
+        } else if pins[i].name == clean { pins[i].name = "" }
+    }
+    if !known { pins.push(Pin { cid: c.copy_of(), name: clean }) }
+    s.write_pins(pins)?
+}
+
 /// Whether there was a pin to remove. The write lock must be held.
 pub fn Store.unpin(s: Store, c: Cid) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
     let pins = s.pins()?

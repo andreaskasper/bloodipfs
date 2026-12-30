@@ -73,6 +73,11 @@ jobs:
           cd src && "$HOME/.blood/bin/blood" build --release -o ../build/bloodipfs
       - name: Through routers and gateways
         run: timeout 120 build/bloodipfs fetch bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi
+      - name: By name
+        run: |
+          build/bloodipfs resolve docs.ipfs.tech en.wikipedia-on-ipfs.org k51qzi5uqu5dip7dqovvkldk0lz03wjkc2cndoskxpyh742gvcd5fw4mudsorj
+          timeout 300 build/bloodipfs fetch /ipns/docs.ipfs.tech
+          build/bloodipfs pin ls
       - name: From peers, over Bitswap
         run: timeout 120 python3 test/public_peers.py build/bloodipfs
 

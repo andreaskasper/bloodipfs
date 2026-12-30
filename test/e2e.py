@@ -5,9 +5,9 @@
 
 Needs nothing but Python. `test/kubo.py` and `test/peers.py` add comparisons with Kubo.
 """
-import base64, hashlib, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, time
+import base64, hashlib, http.client, http.server, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 BIN = os.path.abspath(sys.argv[1])
 TMP = tempfile.mkdtemp(prefix="bipfs-e2e-")
@@ -248,7 +248,7 @@ def gateway(root, files):
     assert get(at, f"/ipfs/{missing}")[0] == 404
     assert get(at, f"/ipfs/{missing}?format=raw", Cache_Control="only-if-cached")[0] == 412
     for path, status in [("/ipfs/", 400), ("/ipfs/nonsense", 400), (f"/ipfs/{root}/nope", 404), (f"/ipfs/{root}/../../etc/passwd", 404), ("/x", 404), (f"/ipfs/{root}?format=tar", 406),
-                         ("/ipns/example.com", 501), (f"/ipfs/{root}/%zz", 400), (f"/ipfs/{root}?format=car&dag-scope=x", 400), (f"/ipfs/{root}/a?format=raw", 404)]:
+                         ("/ipns/example.com", 404), (f"/ipfs/{root}/%zz", 400), (f"/ipfs/{root}?format=car&dag-scope=x", 400), (f"/ipfs/{root}/a?format=raw", 404)]:
         assert get(at, path)[0] == status, (path, get(at, path)[0])
     assert get(at, "/", "POST")[0] == 405 and get(at, "/", "OPTIONS")[0] == 204
     assert b"\r\nX-Evil" not in raw(at, f"GET /ipfs/{root}/%0d%0aX-Evil:1/?filename=a%0d%0aX-Evil:1 HTTP/1.0\r\n\r\n".encode()).split(b"\r\n\r\n")[0]
@@ -319,6 +319,68 @@ def gateway(root, files):
     print("hostile input: ok")
 
 
+def names():
+    """A site moves on: a name service of our own points first to one version, then to the next."""
+    links = {}
+
+    class Dns(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            name = parse_qs(urlsplit(self.path).query)["name"][0]
+            body = json.dumps({"Answer": [{"type": 16, "data": f'"dnslink={links[name]}"'}] if name in links else []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    dns = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Dns)
+    threading.Thread(target=dns.serve_forever, daemon=True).start()
+    versions = []
+    for n in (1, 2):
+        os.makedirs(f"{TMP}/v{n}/sub")
+        open(f"{TMP}/v{n}/index.html", "w").write(f"<h1>version {n}")
+        open(f"{TMP}/v{n}/sub/index.html", "w").write("below")
+        versions.append(run("add", "-r", "-q", f"{TMP}/v{n}", repo="author").decode().strip())
+    author, source = serve("author")
+    os.environ.update(BIPFS_DNS=f"http://127.0.0.1:{dns.server_port}/q", BIPFS_ROUTERS="", BIPFS_GATEWAYS=f"http://127.0.0.1:{source}")
+    links.update({"_dnslink.site.test": f"/ipfs/{versions[0]}", "_dnslink.www.site.test": "/ipns/site.test", "_dnslink.a.test": "/ipns/b.test", "_dnslink.b.test": "/ipns/a.test", "_dnslink.deep.test": f"/ipfs/{versions[0]}/sub"})
+    try:
+        assert run("resolve", "/ipns/Site.test", "www.site.test/x").decode() == f"/ipfs/{versions[0]}\n/ipfs/{versions[0]}/x\n"
+        assert "circles" in run("resolve", "a.test", ok=False) and "no DNSLink" in run("resolve", "none.test", ok=False) and "neither" in run("resolve", "nonsense", ok=False)
+        assert "whole CID" in run("fetch", "/ipns/deep.test", repo="mirror", ok=False)
+        run("fetch", "/ipns/site.test", repo="mirror")
+        assert run("pin", "ls", repo="mirror").decode() == f"{versions[0]} /ipns/site.test\n"
+        mirror, at = serve("mirror")
+        time.sleep(0.6)
+        for path, host in [("/ipns/site.test/", "x"), ("/", "site.test"), ("/", "SITE.test:8080"), ("/index.html", "site.test")]:
+            s, h, b = get(at, path, Host=host)
+            assert (s, b) == (200, b"<h1>version 1") and "immutable" not in h["cache-control"], (path, host, s)
+        assert get(at, "/sub", Host="site.test")[1]["location"] == "/sub/" and get(at, "//sub", Host="site.test")[1]["location"] == "/sub/"
+        assert get(at, "/ipns/site.test/sub")[1]["location"] == "/ipns/site.test/sub/"
+        # The site has its host for itself: no metrics, no foreign content.
+        assert get(at, "/metrics", Host="site.test")[0] == 404 and get(at, f"/ipfs/{versions[0]}/", Host="site.test")[0] == 404
+        assert get(at, "/../../metrics", Host="site.test")[0] == 404 and get(at, "/ipns/other.test/")[0] == 404
+        assert get(at, "/metrics")[0] == 200
+        links["_dnslink.site.test"] = f"/ipfs/{versions[1]}"
+        run("fetch", "--replace", "/ipns/site.test", repo="mirror")
+        time.sleep(1)
+        assert get(at, "/", Host="site.test")[2] == b"<h1>version 2"
+        assert run("pin", "ls", repo="mirror").decode() == f"{versions[1]} /ipns/site.test\n"
+        # The author can do without a name service, and without --replace the old version stays.
+        run("pin", "add", "--name", "/ipns/mine.test", versions[0], repo="author")
+        run("pin", "add", "--name", "/ipns/mine.test", versions[1], repo="author")
+        assert run("pin", "ls", repo="author").decode().split("\n")[:2] == [f"{versions[0]}", f"{versions[1]} /ipns/mine.test"]
+        time.sleep(1)
+        assert get(source, "/", Host="mine.test")[2] == b"<h1>version 2"
+    finally:
+        for k in ("BIPFS_DNS", "BIPFS_ROUTERS", "BIPFS_GATEWAYS"):
+            del os.environ[k]
+        dns.shutdown()
+    print("names: ok")
+
+
 def api():
     at = port()
     node, gw = serve(BIPFS_API=f"127.0.0.1:{at}")
@@ -380,6 +442,7 @@ def handshakes():
 
 try:
     gateway(*command_line())
+    names()
     api()
     handshakes()
     print("ok")

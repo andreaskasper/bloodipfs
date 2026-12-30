@@ -340,6 +340,7 @@ pub fn resolve(s: Store, root: Cid, path: [u8]) -> Cid needs { std.sys.Fs } fail
 
 /// Splits `/ipfs/<cid>/a/b`, `ipfs://<cid>/a/b` or `<cid>/a/b` into the CID and the path behind it.
 pub fn split_target(t: str) -> (Cid, Vec<u8>) fails { BadCid } {
+    if split_name(t) is .Some(_) { fail BadCid { text: t.clone(), why: "a name; `bipfs resolve` finds out what it stands for" } }
     let b: [u8] = t
     let from: u64 = if t.starts_with("/ipfs/") { 6 } else if t.starts_with("ipfs://") { 7 } else { 0 }
     let end: u64 = std.bytes.find_byte(b, from, b.len, '/')
@@ -416,50 +417,83 @@ priv fn cut(data: [u8], start: u64, from: u64, to: u64) -> Option<std.bytes.Byte
 /// One piece of a file on its way out.
 priv struct Ahead { buf: std.bytes.Bytes, digest: Digest, place: Option<Place>, skip: u64, take: u64, trouble: str }
 
-/// Sends a file's bytes from `from` to `to` to `sink`. Blocks are read ahead and checked against their
-/// hash on all cores.
+/// Sends a file's bytes from `from` to `to` to `sink`. Blocks are checked against their hash on all
+/// cores, and the next ones are read while the sink takes its time.
 pub fn copy_range(s: Store, c: Cid, from: u64, to: u64, sink: |[u8]| -> Result<(), std.sys.IoError>)
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
     let r = FileReader.new(c, from, to)
-    let ahead: Vec<Ahead> = []
     let most: u64 = std.num.clamp<u64>(std.tasks.Tasks.width() * 2, 2, 64)
-    let more: bool = true
-    while more {
-        let n: u64 = 0
-        while n < most {
-            let .Some(p) = r.next(s)? else {
-                more = false
-                break
-            }
-            if n == ahead.len() { ahead.push(Ahead { buf: std.bytes.Bytes.new(), digest: Digest { raw: [0u8; 32] }, place: .None, skip: 0, take: 0, trouble: "" }) }
-            ahead[n].buf.clear()
-            match p {
-                .Bytes(b) => {
-                    ahead[n].place = .None
-                    ahead[n].skip = 0
-                    ahead[n].take = b.len()
-                    ahead[n].buf.push_bytes(b)
-                },
-                .Block { digest, place, skip, take } => {
-                    ahead[n].digest = digest
-                    ahead[n].place = .Some(place)
-                    ahead[n].skip = skip
-                    ahead[n].take = take
-                },
-            }
-            n += 1
-        }
-        // One small file is not worth waking anybody.
-        if n == 1 { fetch_ahead(s, mut ahead[0]) }
-        else if n > 1 { std.tasks.par_for_chunks_mut(mut ahead.slice_mut(0, n), 1) { _, mut one => fetch_ahead(s, mut one[0]) } }
-        for i in 0..n {
-            if !ahead[i].trouble.is_empty() { fail RepoError { what: ahead[i].trouble.clone() } }
-            if sink(ahead[i].buf.view_range(ahead[i].skip, ahead[i].skip + ahead[i].take)) is .Err(e) { fail e.clone() }
-        }
+    let out: Vec<Ahead> = []
+    let next: Vec<Ahead> = []
+    let n: u64 = plan_ahead(mut r, s, mut out, most)?
+    load_ahead(s, mut out, n)
+    while n > 0 {
+        let m: u64 = if n == most { plan_ahead(mut r, s, mut next, most)? } else { 0 }
+        for i in 0..n { if !out[i].trouble.is_empty() { fail RepoError { what: out[i].trouble.clone() } } }
+        let sent = if m == 0 { send_ahead(out, n, sink) } else { send_and_load(s, out, n, mut next, m, sink) }
+        if sent is .Err(e) { fail e.clone() }
+        std.mem.swap(mut out, mut next)
+        n = m
     }
 }
 
+/// Fills `ahead` with the next pieces of a file, still unread, and returns how many there are.
+priv fn plan_ahead(mut r: FileReader, s: Store, mut ahead: Vec<Ahead>, most: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    let n: u64 = 0
+    while n < most {
+        let .Some(p) = r.next(s)? else { break }
+        if n == ahead.len() { ahead.push(Ahead { buf: std.bytes.Bytes.new(), digest: Digest { raw: [0u8; 32] }, place: .None, skip: 0, take: 0, trouble: "" }) }
+        ahead[n].buf.clear()
+        match p {
+            .Bytes(b) => {
+                ahead[n].place = .None
+                ahead[n].skip = 0
+                ahead[n].take = b.len()
+                ahead[n].buf.push_bytes(b)
+            },
+            .Block { digest, place, skip, take } => {
+                ahead[n].digest = digest
+                ahead[n].place = .Some(place)
+                ahead[n].skip = skip
+                ahead[n].take = take
+            },
+        }
+        n += 1
+    }
+    n
+}
+
+priv fn load_ahead(s: Store, mut ahead: Vec<Ahead>, n: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    // One small file is not worth waking anybody.
+    if n == 1 { fetch_ahead(s, mut ahead[0]) }
+    else if n > 1 { std.tasks.par_for_chunks_mut(mut ahead.slice_mut(0, n), 1) { _, mut one => fetch_ahead(s, mut one[0]) } }
+}
+
+/// Sends one batch while the next one is read.
+priv fn send_and_load(s: Store, out: Vec<Ahead>, n: u64, mut next: Vec<Ahead>, m: u64, sink: |[u8]| -> Result<(), std.sys.IoError>) -> Result<(), std.sys.IoError>
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    // Nobody else wants the lock. It is how a task gets to change something.
+    let slot = std.sync.Mutex.new(std.mem.replace(mut next, []))
+    let sent = scope {
+        let t = fork { slot.with { mut v => load_ahead(s, mut v, m) } }
+        let r = send_ahead(out, n, sink)
+        std.tasks.Task.join_ok(move t)
+        r
+    }
+    next = std.sync.Mutex.into_inner(move slot)
+    sent
+}
+
+priv fn send_ahead(ahead: Vec<Ahead>, n: u64, sink: |[u8]| -> Result<(), std.sys.IoError>) -> Result<(), std.sys.IoError> {
+    for i in 0..n {
+        let r = sink(ahead[i].buf.view_range(ahead[i].skip, ahead[i].skip + ahead[i].take))
+        if r is .Err(_) { return move r }
+    }
+    .Ok(())
+}
+
 priv fn fetch_ahead(s: Store, mut a: Ahead) needs { std.sys.Fs } {
+    a.trouble = ""
     let .Some(p) = a.place else { return }
     a.trouble = try {
         s.read_place(p, mut a.buf)?

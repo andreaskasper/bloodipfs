@@ -19,13 +19,16 @@ Files
 
 Network
   serve                                run the gateway, the API and the peer-to-peer node
-  fetch CID [--peer ADDRESS]           bring a CID here from the network and pin it
+  fetch CID|NAME [--peer ADDRESS]      bring a CID, or what a name points to, here and pin it
+      --replace   release what the name pointed to before
+  resolve NAME...                      show what a domain or an IPNS name points to
   announce [--remove] [CID...]         tell the network that this node has its pins, or these CIDs
   id                                   show this node's identity
 
 Repository
   init                                 create the repository
   pin add|rm CID... | pin ls           keep, release or list roots
+      pin add --name NAME [--replace] CID   the gateway serves it as NAME, like /ipns/example.com
   gc                                   delete everything no pin needs
   verify [--reindex]                   read every block again and check its hash
   stat                                 blocks, bytes and pins
@@ -267,8 +270,20 @@ priv fn is_folder(store: Store, c: Cid) -> bool needs { std.sys.Fs } fails { std
 
 pub fn cmd_pin(mut store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
-    let a = parse_args(args, [])?
+    let name: str = ""
+    let others: Vec<str> = []
+    let k: u64 = 0
+    while k < args.len {
+        if args[k] == "--name" && k + 1 < args.len {
+            name = args[k + 1].clone()
+            if split_name(name) is .Some(n) { name = "/ipns/${n.0}" }
+            k += 1
+        } else { others.push(args[k].clone()) }
+        k += 1
+    }
+    let a = parse_args(others, ["--replace"])?
     let what: str = if a.rest.len() > 0 { a.rest[0].clone() } else { "" }
+    if !name.is_empty() && (what != "add" || a.rest.len() != 2) { fail Usage { what: "--name goes with pin add and one CID" } }
     match what {
         "ls" => for p in store.pins()? { std.sys.Stdio.write_out(if p.name.is_empty() { "${p.cid.text()}\n" } else { "${p.cid.text()} ${printable(std.bytes.of_str(p.name))}\n" })? },
         "add" | "rm" if a.rest.len() > 1 => {
@@ -278,7 +293,7 @@ pub fn cmd_pin(mut store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio,
                 if what == "add" {
                     let seen = new_seen()?
                     mark(store, c, mut seen)?
-                    store.pin(c, "")?
+                    if name.is_empty() { store.pin(c, "")? } else { store.pin_as(c, name, a.has("--replace"))? }
                 } else if !store.unpin(c)? { fail RepoError { what: "${c.text()} is not pinned" } }
                 std.sys.Stdio.write_out("${if what == "add" { "pinned" } else { "unpinned" }} ${c.text()}\n")?
             }
@@ -363,7 +378,7 @@ pub fn cmd_stat(store: Store) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     std.sys.Stdio.write_out("pins        ${store.pins()?.len()}\n")?
 }
 
-pub fn cmd_fetch(mut store: Store, args: [str], move from: Sources, id: Identity)
+pub fn cmd_fetch(mut store: Store, args: [str], move from: Sources, names: NameSources, id: Identity)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup }
     fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, Usage } {
     let rest: Vec<str> = []
@@ -378,14 +393,26 @@ pub fn cmd_fetch(mut store: Store, args: [str], move from: Sources, id: Identity
             i += 1
         }
     }
-    let a = parse_args(rest, [])?
-    if a.rest.len() == 0 { fail Usage { what: "fetch needs a CID" } }
+    let a = parse_args(rest, ["--replace"])?
+    if a.rest.len() == 0 { fail Usage { what: "fetch needs a CID or a name like /ipns/example.com" } }
     let live: bool = std.sys.Stdio.is_tty(2i32)
     for t in a.rest {
-        let (c, path) = split_target(t)?
-        if path.len() > 1 { fail Usage { what: "fetch takes a whole CID, without a path" } }
+        let named = split_name(t)
+        let (c, path) = match named {
+            .Some(n) => {
+                let (c, p) = resolve_name(n.0, n.1, names)?
+                (move c, std.bytes.of_str(p))
+            },
+            .None => split_target(t)?,
+        }
+        if path.len() > 1 { fail Usage { what: "fetch takes a whole CID, and $t leads to /ipfs/${c.text()}${std.text.from_utf8_lossy(path)}" } }
         fetch_dag(mut store, id, c, "", from, { blocks, bytes => if live { show("\r\x1b[K$blocks blocks, ${human(bytes)}") } })?
         if live { show("\r\x1b[K") }
+        if named is .Some(n) {
+            store.lock()?
+            store.pin_as(c, "/ipns/${n.0}", a.has("--replace"))?
+            store.unlock()?
+        }
         std.sys.Stdio.write_out("fetched ${c.text()}\n")?
     }
 }

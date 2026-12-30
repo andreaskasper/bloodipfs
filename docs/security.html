@@ -56,13 +56,14 @@
 </section>
 <section id="visible">
 <h2>What others can see</h2>
-<p>Whoever reaches the gateway or the peer port gets every block whose CID they know, pinned or not, announced or not. CIDs turn up in logs, links and browser histories. Do not treat them as passwords, and encrypt what must stay secret before you add it.</p><ul><li><strong>After <code>add</code>:</strong> nothing. It does not touch the network.</li><li><strong>During <code>fetch</code>:</strong> the router and the sources learn your address and which CIDs you want.</li><li><strong>After <code>announce</code>:</strong> the hashes of all blocks, your address and your node&rsquo;s identity are public.</li></ul>
+<p>Whoever reaches the gateway or the peer port gets every block whose CID they know, pinned or not, announced or not. CIDs turn up in logs, links and browser histories. Do not treat them as passwords, and encrypt what must stay secret before you add it.</p><ul><li><strong>After <code>add</code>:</strong> nothing. It does not touch the network.</li><li><strong>During <code>fetch</code> and <code>resolve</code>:</strong> the router, the DNS server and the sources learn your address and which CIDs and names you want.</li><li><strong>After <code>announce</code>:</strong> the hashes of all blocks, your address and your node&rsquo;s identity are public.</li></ul>
 </section>
 <section id="defences">
 <h2>Defences</h2>
 <div class="table-wrap wrap-first"><table><thead><tr><th>Threat</th><th>Answer</th></tr></thead><tbody>
 <tr><td>A source sends something else</td><td>Every block is hashed before it is stored. The same goes for CAR files and the API.</td></tr>
 <tr><td>A provider points at your own network</td><td>From routing answers, only names over HTTPS and public addresses are used.</td></tr>
+<tr><td>A name points to something forged</td><td>IPNS records need a valid signature by the key in the name. DNSLinks are as trustworthy as the resolver in <code>BIPFS_DNS</code>.</td></tr>
 <tr><td>A web page uses the API behind your back</td><td>Requests with an <code>Origin</code> or <code>Referer</code> header are refused, and GET is not accepted.</td></tr>
 <tr><td>A stranger fills the disk</td><td>The gateway never fetches. Only commands and the API write.</td></tr>
 <tr><td>File names that lead out of the target folder</td><td><code>get</code> refuses <code>..</code>, slashes and empty names.</td></tr>

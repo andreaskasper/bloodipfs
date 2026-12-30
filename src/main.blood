@@ -1,7 +1,7 @@
 /// Finds the repository, runs a command and turns failures into messages.
 namespace bloodipfs
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 priv fn repo_dir() -> str needs { std.sys.Env } fails { Usage } {
     if std.sys.Env.var("BLOODIPFS_PATH") is .Some(p) { if !p.is_empty() { return p } }
@@ -17,8 +17,12 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     match cmd {
         "help" | "--help" | "-h" => { std.sys.Stdio.write_out(HELP)?; return 0 },
         "version" | "--version" => { std.sys.Stdio.write_out("bloodipfs $VERSION\n")?; return 0 },
-        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" => {},
+        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" | "resolve" => {},
         _ => fail Usage { what: "unknown command $cmd" },
+    }
+    if cmd == "resolve" {
+        cmd_resolve(rest, name_sources())?
+        return 0
     }
     let dir = repo_dir()?
     // Reading from a repository that is not there is an error, writing to it creates it.
@@ -36,7 +40,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         "stat" => cmd_stat(store)?,
         "verify" => { if !cmd_verify(mut store, rest)? { return 1 } },
         "serve" => cmd_serve(mut store)?,
-        "fetch" => cmd_fetch(mut store, rest, sources(), load_identity(dir)?)?,
+        "fetch" => cmd_fetch(mut store, rest, sources(), name_sources(), load_identity(dir)?)?,
         "announce" => cmd_announce(mut store, rest, load_identity(dir)?, setting("BIPFS_PUBLIC_URL", ""), urls("BIPFS_INDEXERS", "https://cid.contact"))?,
         "id" => std.sys.Stdio.write_out("${load_identity(dir)?.peer_id()}\n")?,
         "gc" => {
@@ -133,6 +137,10 @@ priv fn urls(name: str, fallback: str) -> Vec<str> needs { std.sys.Env } {
 
 priv fn sources() -> Sources needs { std.sys.Env } {
     Sources { gateways: urls("BIPFS_GATEWAYS", "https://trustless-gateway.link"), routers: urls("BIPFS_ROUTERS", "https://delegated-ipfs.dev"), peers: [] }
+}
+
+priv fn name_sources() -> NameSources needs { std.sys.Env } {
+    NameSources { dns: urls("BIPFS_DNS", "https://cloudflare-dns.com/dns-query"), routers: urls("BIPFS_ROUTERS", "https://delegated-ipfs.dev") }
 }
 
 priv fn complain(s: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodipfs: $s"); 1 }

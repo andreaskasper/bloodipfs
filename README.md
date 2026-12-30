@@ -41,6 +41,7 @@ whoever gets them can check them, so it does not matter who sent them.
 
 - **Language:** Blood 0.0.28 with its own `http` and `tls` packages; AWS-LC for TLS
 - **Formats:** CIDv0 and v1, UnixFS with sharded folders, dag-cbor, dag-json, CAR v1 and v2
+- **Names:** DNSLink and IPNS records, checked against their signature
 - **Network:** trustless gateway, delegated routing, Bitswap 1.2 over TCP, Noise and Yamux, IPNI
 - **Footprint:** a binary of 5.6 MB and 4 MB of RAM for an idle gateway
 - **Private by default:** `add` talks to nobody, and `serve` listens on `127.0.0.1` only
@@ -53,13 +54,13 @@ page cache.
 
 | | bloodipfs | Kubo |
 | --- | ---: | ---: |
-| Add a 4 GiB file | 3.9 s | 5.8 s |
-| Only compute its CID | 2.1 s | 3.9 s |
-| Read it into a pipe | 7.1 s | **4.8 s** |
-| Verify the repository | 3.1 s | 5.0 s |
-| Add 50,000 small files | 2.3 s | 4.1 s |
-| Write them back to disk | 0.7 s | 3.6 s |
-| Memory while doing so | 31 – 36 MB | 88 – 110 MB |
+| Add a 4 GiB file | 3.4 s | 5.3 s |
+| Only compute its CID | 1.5 s | 3.4 s |
+| Read it into a pipe | 4.7 s | 4.4 s |
+| Verify the repository | 2.6 s | 4.0 s |
+| Add 50,000 small files | 2.0 s | 3.4 s |
+| Write them back to disk | 0.7 s | 3.0 s |
+| Memory while doing so | 31 – 38 MB | 79 – 113 MB |
 
 And the gateway, with the load generator on the same two cores:
 
@@ -103,6 +104,7 @@ bipfs add -r photos/            # prints a CID for each file and the folder
 bipfs ls bafybei…               # what is in it
 bipfs get bafybei… -o copy/     # write it back, every block checked
 bipfs fetch bafybei…            # bring something here from the network
+bipfs fetch /ipns/docs.ipfs.tech  # or whatever a name points to right now
 bipfs car export bafybei… -o photos.car
 bipfs serve                     # gateway, API and peers
 ```
@@ -116,10 +118,11 @@ There is no published image yet; the compose file builds one.
 | `add [-r] [-w] [-H] [-q] [-n] [--nocopy] [--no-pin] PATH…` | Add files or folders; `-` reads stdin. `-n` only computes the CID. `--nocopy` leaves the data where it is and remembers the place. |
 | `cat CID[/PATH]` · `get CID[/PATH] [-o TARGET]` · `ls CID[/PATH]` | Read. Every block is checked against its hash on the way out. |
 | `diff CID CID` | What changed between two folders |
-| `fetch CID [--peer ADDRESS]` | Bring a CID here from the network and pin it. Interrupted fetches continue where they stopped. |
+| `fetch CID\|NAME [--peer ADDRESS] [--replace]` | Bring a CID, or what a name like `/ipns/example.com` points to, here from the network and pin it. `--replace` releases what the name pointed to before. Interrupted fetches continue where they stopped. |
+| `resolve NAME…` | Show what a domain or an IPNS name points to |
 | `serve` | Run the gateway, the API and the peer-to-peer node |
 | `announce [--remove] [CID…]` | Tell the network that this node has its pins, or these CIDs |
-| `pin add\|rm CID…` · `pin ls` · `gc` | Keep and release; `gc` deletes everything no pin needs |
+| `pin add\|rm CID…` · `pin ls` · `gc` | Keep and release; `gc` deletes everything no pin needs. `pin add --name /ipns/example.com CID` gives the content a name. |
 | `verify [--reindex]` · `stat` · `id` | Read every block again; sizes; this node's identity |
 | `car export CID [-o FILE]` · `car import FILE…` · `block CID` | CAR files and single blocks |
 
@@ -140,13 +143,30 @@ environment variables for `serve`, `fetch` and `announce`, all optional.
 | `BIPFS_PUBLIC_SWARM` | — | How others reach that port, like `/ip4/203.0.113.7/tcp/4001` |
 | `BIPFS_PUBLIC_URL` | — | How others reach the gateway, like `https://ipfs.example.com`. `announce` needs it. |
 | `BIPFS_MAX_CONNECTIONS`, `BIPFS_MAX_PEERS` | `1000`, `256` | Limits. Keep their sum below `ulimit -n`. |
-| `BIPFS_ROUTERS` | `https://delegated-ipfs.dev` | Who `fetch` asks where a CID is |
+| `BIPFS_ROUTERS` | `https://delegated-ipfs.dev` | Who `fetch` asks where a CID is, and for IPNS records |
+| `BIPFS_DNS` | `https://cloudflare-dns.com/dns-query` | DNS over HTTPS for DNSLinks, with JSON answers |
 | `BIPFS_GATEWAYS` | `https://trustless-gateway.link` | Gateways `fetch` always tries last |
 | `BIPFS_INDEXERS` | `https://cid.contact` | Who `announce` tells |
 
 > **What others can see:** the gateway and the peer port hand out *every* block
 > in the repository to anybody who reaches them and knows its CID, announced or
 > not. A CID is not a password. Encrypt what must stay secret before adding it.
+
+## Websites
+
+What has a name like `/ipns/example.com` in the repository is served under
+`/ipns/example.com/`, and as a whole website to everybody who asks for the host
+`example.com`. Point the domain to the node or to a proxy in front of it:
+
+```bash
+# A mirror of somebody else's site, renewed by a timer
+bipfs fetch --replace /ipns/docs.ipfs.tech && bipfs gc
+
+# A site of your own, with no name service involved
+bipfs pin add --name /ipns/example.com --replace "$(bipfs add -r -q site/)"
+```
+
+The gateway never looks up a name for a visitor. It knows what you gave it.
 
 ## Metrics
 
@@ -181,7 +201,8 @@ environment variables for `serve`, `fetch` and `announce`, all optional.
   over HTTPS. You can choose which.
 - **No QUIC, WebTransport, relays or hole punching.** Peers connect over TCP, and
   this node has to be reachable to serve them.
-- **No IPNS or DNSLink, no HTML previews of dag-cbor, no TAR.**
+- **No publishing under IPNS names,** only reading them. No HTML previews of
+  dag-cbor, no TAR.
 - **SHA-256 only,** plus tiny inlined blocks. Others are counted and skipped.
 - **One thread for the gateway and the peers.** See the
   [roadmap](https://andreaskasper.github.io/bloodipfs/roadmap.html).
@@ -239,6 +260,7 @@ sh test/conformance.sh build/bloodipfs                    # IPFS' gateway suite
     ├── dial.blood            # connections to peers
     ├── fetch.blood           # blocks from the network
     ├── announce.blood        # IPNI advertisements
+    ├── names.blood           # DNSLink and IPNS
     └── *_tests.blood
 ```
 

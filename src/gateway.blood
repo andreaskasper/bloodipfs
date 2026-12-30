@@ -49,7 +49,9 @@ pub struct Counters {
     pub open: u64 = 0,
 }
 
-pub struct Gateway { options: GatewayOptions, counters: Counters, started_s: u64, now_s: u64, peers: PeerCounters, refreshed_ms: u64, id: Identity }
+pub struct Gateway { options: GatewayOptions, counters: Counters, started_s: u64, now_s: u64, peers: PeerCounters, refreshed_ms: u64, id: Identity,
+    /// Pins with a name like `/ipns/example.com`, by the part behind `/ipns/`, and when they were read.
+    names: Vec<(str, Cid)>, names_seen: i64 }
 
 pub struct PeerCounters {
     pub open: u64 = 0,
@@ -155,6 +157,23 @@ priv fn disposition(kind: str, name: str) -> str {
     "Content-Disposition: $kind; filename=\"${clean.to_str() ?? "file"}\"; filename*=UTF-8''$full\r\n"
 }
 
+/// Looks at the pin list again if it changed.
+pub fn Gateway.refresh_names(mut g: Gateway, store: Store) needs { std.sys.Fs } {
+    let seen: i64 = match (try std.sys.Fs.stat("${store.dir}/pins")) { .Ok(st) => st.modified.ns, .Err(_) => 0 }
+    if seen == g.names_seen { return }
+    let pins = store.pins() catch { _ => return }
+    g.names = []
+    for p in pins { if split_name(p.name) is .Some(n) { g.names.push((n.0.clone(), p.cid.copy_of())) } }
+    g.names_seen = seen
+}
+
+/// The CID this node has for a name. Nobody is asked: only what was fetched or pinned under the name
+/// counts.
+priv fn Gateway.named(g: Gateway, name: [u8]) -> Option<Cid> {
+    for n in g.names { if same_word(name, std.bytes.of_str(n.0)) || std.bytes.eq(name, std.bytes.of_str(n.0)) { return .Some(n.1.copy_of()) } }
+    .None
+}
+
 /// Writes the head of an answer to `out` and returns what has to follow it.
 pub fn respond(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: std.bytes.Bytes) -> Body needs { std.sys.Fs, std.sys.Random } {
     let head_only: bool = req.method is .Head
@@ -166,7 +185,24 @@ pub fn respond(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
         out.push_str("Allow: GET, HEAD, OPTIONS\r\n\r\n")
         return .Done
     }
-    if !std.bytes.starts_with(path, b"/ipfs/") {
+    // A request for a domain whose content is here gets that and nothing else, like on any web server.
+    let host: [u8] = slice_of(buf, req.host)
+    let site: Option<Cid> = if g.names.is_empty() { .None } else { g.named(host[0..std.bytes.find_byte(host, 0, host.len, ':')]) }
+    let inner: Vec<u8> = path.to_vec()
+    let named: bool = false
+    if site is .Some(c) {
+        inner = std.bytes.of_str("/ipfs/${c.text()}")
+        inner.push_bytes(path)
+        named = true
+    } else if std.bytes.starts_with(path, b"/ipns/") {
+        let end: u64 = std.bytes.find_byte(path, 6, path.len, '/')
+        if g.named(path[6..end]) is .Some(c) {
+            inner = std.bytes.of_str("/ipfs/${c.text()}")
+            inner.push_bytes(path[end..])
+            named = true
+        }
+    }
+    if !std.bytes.starts_with(inner, b"/ipfs/") {
         g.counters.other += 1
         let text: str = "text/plain; charset=utf-8"
         if std.bytes.eq(path, b"/metrics") { plain(mut g, mut out, 200, ka, head_only, METRICS_TYPE, "", render_metrics(g, store)) }
@@ -181,12 +217,12 @@ pub fn respond(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
             if ipni_block(store.dir, std.text.from_utf8_lossy(path[12..])) is .Some(b) { plain(mut g, mut out, 200, ka, head_only, "application/json", FOREVER, b) }
             else { plain(mut g, mut out, 404, ka, head_only, text, "", b"Not found.\n") }
         }
-        else if std.bytes.starts_with(path, b"/ipns/") { plain(mut g, mut out, 501, ka, head_only, text, "", b"This gateway does not resolve IPNS names.\n") }
+        else if std.bytes.starts_with(path, b"/ipns/") { plain(mut g, mut out, 404, ka, head_only, text, "", b"This gateway only knows names whose content is here: bipfs fetch /ipns/NAME\n") }
         else { plain(mut g, mut out, 404, ka, head_only, text, "", b"Not found. Content is under /ipfs/<cid>.\n") }
         return .Done
     }
     let from: u64 = out.len()
-    try { answer(mut g, store, buf, req, mut out)? } catch {
+    try { answer(mut g, store, buf, req, inner, named, mut out)? } catch {
         BadCid { text, why } => trouble(mut g, mut out, from, 400, ka, head_only, "$why: ${std.text.from_utf8_lossy(std.bytes.of_str(text))}"),
         NotHere { cid } => {
             let cached: bool = std.bytes.find(slice_of(buf, req.cache_control), 0, req.cache_control.len.to_u64(), b"only-if-cached") != req.cache_control.len.to_u64()
@@ -228,12 +264,14 @@ priv fn clean_path(path: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: std.bytes.Bytes) -> Body
+/// `raw_path` starts with `/ipfs/`. If it is `named`, the client asked for a name, which may point to
+/// something else soon.
+priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, raw_path: [u8], named: bool, mut out: std.bytes.Bytes) -> Body
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath } {
     let head_only: bool = req.method is .Head
     let ka: bool = req.keep_alive
     let query: [u8] = slice_of(buf, req.query)
-    let raw_path: [u8] = slice_of(buf, req.path)
+    let forever: str = if named { "Cache-Control: public, max-age=60\r\n" } else { FOREVER }
     let .Some(decoded) = decode_path(raw_path) else { fail BadCid { text: "", why: "the path is not valid" } }
     let full = clean_path(decoded)
     let slash: u64 = std.bytes.find_byte(full, 6, full.len(), '/')
@@ -263,7 +301,7 @@ priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
     if format is .Raw {
         g.counters.raw += 1
         let tag: str = "\"${c.text()}.raw\""
-        common.push("Etag: $tag\r\n$FOREVER")
+        common.push("Etag: $tag\r\n$forever")
         if is_known(slice_of(buf, req.if_none_match), tag) { return not_modified(mut g, mut out, ka, common) }
         common.push("Content-Type: application/vnd.ipld.raw\r\nVary: Accept\r\n${disposition("attachment", name.unwrap_or("${c.text()}.bin"))}")
         if c.hash is .Inline(v) {
@@ -297,7 +335,7 @@ priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
             scope = .Entity
         }
         let tag: str = "W/\"${c.text()}.car.${match scope { .Block => "b", .Entity => "e", .All => "a" }}${if dups { "d" } else { "" }}${way.len()}${match range { .Some(r) => ".${r.0}-${r.1}", .None => "" }}\""
-        common.push("Etag: $tag\r\n$FOREVER")
+        common.push("Etag: $tag\r\n$forever")
         if is_known(slice_of(buf, req.if_none_match), tag) { return not_modified(mut g, mut out, ka, common) }
         // Without a length only the end of the connection or the last chunk says that all is there.
         begin(mut g, mut out, 200, ka && !req.old)
@@ -329,7 +367,7 @@ priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
             if general { kind = types.1.clone() }
         }
         let tag: str = "\"${c.text()}.${kind.replace("application/", "").replace("vnd.ipld.", "")}\""
-        common.push("Etag: $tag\r\n$FOREVER")
+        common.push("Etag: $tag\r\n$forever")
         if is_known(slice_of(buf, req.if_none_match), tag) { return not_modified(mut g, mut out, ka, common) }
         let file: str = name.unwrap_or("${c.text()}.${if is_json { "json" } else { "cbor" }}")
         let save: bool = !is_json || query_value(query, b"download") == .Some("true")
@@ -347,7 +385,7 @@ priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
         .File { size } => {
             g.counters.file += 1
             let tag: str = "\"${c.text()}\""
-            common.push("Etag: $tag\r\n$FOREVER")
+            common.push("Etag: $tag\r\n$forever")
             if is_known(slice_of(buf, req.if_none_match), tag) { return not_modified(mut g, mut out, ka, common) }
             let kind: str = if format is .Codec { codec, plain: true } { if codec == DAG_JSON { "application/json" } else { "application/cbor" } } else { media_type(store, c, rest, name)? }
             common.push("Content-Type: $kind\r\n")
@@ -358,14 +396,16 @@ priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
         },
         .Symlink { target } => {
             g.counters.file += 1
-            common.push(FOREVER)
+            common.push(forever)
             plain(mut g, mut out, 200, ka, head_only, "inode/symlink", common, target)
             .Done
         },
         .Folder { node, fanout } => {
             g.counters.folder += 1
             if rest.len == 0 || rest[rest.len - 1] != '/' {
-                let to: str = std.text.from_utf8_lossy(raw_path)
+                // Two slashes at the start would be another host.
+                let to: str = std.text.from_utf8_lossy(slice_of(buf, req.path))
+                while to.starts_with("//") { to = to[1..].clone() }
                 plain(mut g, mut out, 301, ka, head_only, "text/plain", "Location: $to/\r\n$common", b"")
                 return .Done
             }
@@ -374,14 +414,14 @@ priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, mut out: s
                 let block = store.need(page)?
                 if thing_of(page, block)? is .File { size } {
                     let tag: str = "\"${c.text()}\""
-                    common.push("Etag: $tag\r\n$FOREVER")
+                    common.push("Etag: $tag\r\n$forever")
                     if is_known(slice_of(buf, req.if_none_match), tag) { return not_modified(mut g, mut out, ka, common) }
                     common.push("Content-Type: text/html; charset=utf-8\r\n")
                     return ranged(mut g, store, buf, req, mut out, common, tag, page, size)?
                 }
             }
             let tag: str = "\"DirIndex-1_CID-${c.text()}\""
-            common.push("Etag: $tag\r\nCache-Control: public, max-age=604800, stale-while-revalidate=2678400\r\n")
+            common.push("Etag: $tag\r\n${if named { forever } else { "Cache-Control: public, max-age=604800, stale-while-revalidate=2678400\r\n" }}")
             if is_known(slice_of(buf, req.if_none_match), tag) { return not_modified(mut g, mut out, ka, common) }
             common.push("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n")
             plain(mut g, mut out, 200, ka, head_only, "text/html; charset=utf-8", common, folder_page(store, c, full)?)

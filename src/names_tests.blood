@@ -1,0 +1,47 @@
+namespace bloodipfs
+
+/// A real record from delegated-ipfs.dev, valid until 1 January 2027.
+priv const RECORD: str = "0a342f697066732f516d5147375538797a31366e53464d377657575a5858586271545141466f6d396b5458366232397057734b4a75591240c6c10273d7df1aec7bed7569025ac52b26addc0ae61398089af581e9226ddec74b370842f470f571e8fde24af066b8b42402d719fc01c4463cec9441f46c7e0d1800221c323032372d30312d30315431333a35363a31332e393630393230355a28163080f092cbdd0842404423a13de3fb180db23c4e2a1dd45f5d886de21872c817238841a91b7caeaccf750cd59727a5694365dc813ad9680260051c04f2fd0480634b55f60edb874b0f4a8901a56354544c1b00000045d964b8006556616c756558342f697066732f516d5147375538797a31366e53464d377657575a5858586271545141466f6d396b5458366232397057734b4a75596853657175656e6365166856616c6964697479581c323032372d30312d30315431333a35363a31332e393630393230355a6c56616c69646974795479706500"
+priv const NAME: str = "k51qzi5uqu5dip7dqovvkldk0lz03wjkc2cndoskxpyh742gvcd5fw4mudsorj"
+
+test "IPNS records count with the right key, signature and date" {
+    let rec: Vec<u8> = std.enc.hex_decode_vec(RECORD)?
+    let .Some(key) = name_key(NAME) else { assert false; return }
+    assert name_text(key) == NAME
+    // The same key in its older spelling.
+    assert name_key(base58(key)) == .Some(key.clone())
+    let day: i64 = 1_798_700_000
+    assert read_record(rec, key, day)? == "/ipfs/QmQG7U8yz16nSFM7vWWZXXXbqTQAFom9kTX6b29pWsKJuY"
+    assert (try read_record(rec, key, day + 86_400 * 9)).is_err()
+    let other = key.clone()
+    other[20] ^= 1u8
+    assert (try read_record(rec, other, day)).is_err()
+    // Everything but the first signature, which nobody should look at, is protected.
+    let through: u64 = 0
+    for i in 0..rec.len() {
+        let bad = rec.clone()
+        bad[i] ^= 1u8
+        if (try read_record(bad, key, day)) is .Ok(p) {
+            assert p == "/ipfs/QmQG7U8yz16nSFM7vWWZXXXbqTQAFom9kTX6b29pWsKJuY"
+            through += 1
+        }
+    }
+    assert through < 110
+    for cut in 0..rec.len() { let _ = try read_record(rec.view_of()[0..cut], key, day) }
+}
+
+test "DNSLinks" {
+    let one = "{\"Answer\":[{\"type\":5,\"data\":\"a.b.\"},{\"type\":16,\"data\":\"\\\"dnslink=/ipfs/bafkqaaa/x\\\"\"}]}"
+    assert read_dns(one) == .Some("/ipfs/bafkqaaa/x")
+    assert read_dns("{\"Answer\":[{\"data\":\"\\\"dnslink=/ipns/exa\\\" \\\"mple.com\\\"\"}]}") == .Some("/ipns/example.com")
+    assert read_dns("{\"Answer\":[{\"data\":\"dnslink=/ipfs/b\"},{\"data\":\"dnslink=/ipfs/a\"}]}") == .Some("/ipfs/a")
+    for none in ["", "{}", "[]", "{\"Answer\":[{\"data\":\"v=spf1\"},{\"data\":7},{}]}", "{\"Answer\":[{\"data\":\"dnslink=http://x\"}]}"] { assert read_dns(none) == .None }
+}
+
+test "names" {
+    assert split_name("/ipns/Docs.IPFS.tech/a/b") == .Some(("docs.ipfs.tech", "/a/b"))
+    assert split_name("ipns://example.com") == .Some(("example.com", ""))
+    assert split_name("/ipfs/bafkqaaa") == .None && split_name("/ipns/") == .None
+    for bad in ["localhost", ".a", "a..b", "a.", "a b.c", "a&b.c", "a.b/c", "a%2e.b"] { assert !is_domain(bad) }
+    assert name_key("bafkqaaa") == .None && name_key("example.com") == .None && name_key("12D3KooW") == .None
+}

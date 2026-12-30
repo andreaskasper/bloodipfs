@@ -17,6 +17,7 @@ pub struct Request {
     if_range: std.bytes.Span,
     if_none_match: std.bytes.Span,
     cache_control: std.bytes.Span,
+    host: std.bytes.Span,
     keep_alive: bool,
     /// HTTP/1.0 knows no chunked answers.
     old: bool,
@@ -64,7 +65,7 @@ pub fn parse_request(buf: [u8], from: u64) -> Parsed requires from <= buf.len {
     let old: bool = buf[line - 1] == '0'
     let req = Request {
         method, path: span(target, mark), query: if mark < stop { span(mark + 1, stop) } else { none }, accept: none, range: none, if_range: none,
-        if_none_match: none, cache_control: none, keep_alive: !old, old, end: blank + 4,
+        if_none_match: none, cache_control: none, host: none, keep_alive: !old, old, end: blank + 4,
     }
     let at: u64 = line + 2
     while at < blank {
@@ -82,6 +83,7 @@ pub fn parse_request(buf: [u8], from: u64) -> Parsed requires from <= buf.len {
         else if same_word(name, b"range") { req.range = value }
         else if same_word(name, b"if-range") { req.if_range = value }
         else if same_word(name, b"if-none-match") { req.if_none_match = value }
+        else if same_word(name, b"host") { req.host = value }
         else if same_word(name, b"cache-control") { req.cache_control = value }
         else if (same_word(name, b"content-length") && !std.bytes.eq(buf[v..end], b"0")) || same_word(name, b"transfer-encoding") {
             // Nothing here takes a body, and guessing where it ends would desynchronise a proxy.

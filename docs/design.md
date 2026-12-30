@@ -87,6 +87,22 @@ network.
 such as cid.contact read from the gateway. This needs no DHT and no constant
 renewal: an advertisement stays valid until it is withdrawn.
 
+## Names
+
+A CID never changes what it stands for, so something has to. `names.blood` reads
+two kinds of pointers: a TXT record of a domain (DNSLink), looked up over HTTPS,
+and an IPNS record from a delegated router. The second one is signed by the key it
+is named after, and signature, key and date are checked here. Only version 2
+signatures count. The first one is as trustworthy as the resolver.
+
+Names are looked up when somebody types `resolve` or `fetch`. The result is a pin
+that carries the name, and the gateway only knows these. That way no visitor can
+make the node ask or load anything, a site keeps working while its name service is
+down, and it changes when its owner says so.
+
+A host with a name has its address for itself: no `/metrics`, no `/ipfs/`. Foreign
+content on the same origin could read what a site stores in the browser.
+
 ## Why no DHT
 
 A node in the DHT keeps hundreds of connections open and has to repeat its
