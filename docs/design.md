@@ -23,6 +23,8 @@ What is decided, and why. The code is the reference for everything else.
 ├── packs/         # blocks, one after the other, up to 1 GiB per file
 ├── pins           # one line per root: CID and name
 ├── identity       # the Ed25519 seed of this node, mode 0600
+├── keys/          # more keys, each of which is an IPNS name
+├── ipns/          # what they point to, sequence number and time
 └── ipni/          # advertisements, once something was announced
 ```
 
@@ -67,8 +69,11 @@ blocks anyway.
 
 ## The node
 
-One thread and one poller for the gateway and all peers. The API has a second
-thread, because it waits for slow clients and disks. The protocol code for peers
+One event loop per core, up to four, each with a poller and its own view of the
+repository. All of them accept from the same socket, so the one that is free first
+takes the next connection. The first loop also serves the peers. The API has its
+own thread, because it waits for slow clients and disks, and so has the renewal of
+published names. The protocol code for peers
 (`peer.blood`, `noise.blood`) does no I/O: bytes go in and bytes come out, which
 keeps it testable without a network.
 
@@ -82,6 +87,12 @@ prefers providers that speak HTTP, then peers over Bitswap, then the gateways in
 `BIPFS_GATEWAYS`. From a stranger's answer it only uses names over HTTPS and
 public addresses, so that nobody can point this node at machines in its own
 network.
+
+**Sharing the work.** Blocks that are missing hang on a board. Every source has a
+worker that takes from it, starting with four at a time and doubling as long as the
+source keeps up. So nobody has to measure who is fast: the fast ones come back
+sooner. A block that is on its way for more than three seconds is given to a second
+source. Whoever fails four times in a row, or lies, gets nothing more for a while.
 
 **Being found.** `announce` writes a chain of signed advertisements that indexers
 such as cid.contact read from the gateway. This needs no DHT and no constant
@@ -100,8 +111,29 @@ that carries the name, and the gateway only knows these. That way no visitor can
 make the node ask or load anything, a site keeps working while its name service is
 down, and it changes when its owner says so.
 
+Publishing is the same thing backwards: `publish` signs a record and hands it to a
+delegated router, which passes it on. Records count for seven days and are renewed
+every twelve hours, because the network itself forgets them after two days. Before
+the first one the router is asked for the last sequence number, so that a key that
+came from a backup does not start below what the network knows.
+
 A host with a name has its address for itself: no `/metrics`, no `/ipfs/`. Foreign
 content on the same origin could read what a site stores in the browser.
+
+## The drive
+
+`bloodfs.blood` speaks the kernel's FUSE protocol without a library. Like the peers'
+half of the node it does no I/O with the kernel itself: a request goes in as bytes,
+the answer comes out, and a test can feed it noise. Inodes belong to a parent and a
+name, not to a CID, because a kernel does not like a folder with two parents. What
+a CID stands for never changes, so the kernel may cache it for a day. The root with
+the pins is the exception and counts for a second.
+
+The last 32 blocks that were read stay in memory, checked. Reads arrive in pieces
+of 128 KiB, and hashing 1 MiB for each of them would be a waste.
+
+Mounting needs a system call that only root may make, or `fusermount3`, which hands
+over a descriptor through a socket. That part is C.
 
 ## Why no DHT
 

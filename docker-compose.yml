@@ -1,7 +1,8 @@
 services:
   bloodipfs:
-    build: .
-    image: bloodipfs
+    image: ghcr.io/andreaskasper/bloodipfs:latest
+    # To build it yourself instead:
+    # build: .
     ports:
       # The gateway, for this machine only. Put a reverse proxy in front to show it to others.
       - "127.0.0.1:8080:8080"

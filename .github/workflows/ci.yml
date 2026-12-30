@@ -48,6 +48,13 @@ jobs:
           blood build --release -o ../build/bloodipfs
       - name: End to end
         run: python3 -W ignore test/e2e.py build/bloodipfs
+      - name: Many sources at once
+        run: python3 test/fetch.py build/bloodipfs
+      - name: The drive
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy fuse3
+          python3 test/mount.py build/bloodipfs
+          sudo python3 test/mount.py build/bloodipfs
       - name: Same CIDs as Kubo
         run: python3 test/kubo.py build/bloodipfs "$RUNNER_TEMP/kubo/ipfs"
       - name: Bitswap with Kubo

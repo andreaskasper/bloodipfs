@@ -17,6 +17,9 @@ RUN mkdir -p /out/usr/local/bin /out/etc/ssl/certs /out/data \
  && chown 65534:65534 /out/data
 
 FROM scratch
+LABEL org.opencontainers.image.source=https://github.com/andreaskasper/bloodipfs \
+      org.opencontainers.image.description="A small, fast IPFS node" \
+      org.opencontainers.image.licenses=MIT
 COPY --from=build /out/ /
 USER 65534:65534
 ENV PATH=/usr/local/bin BLOODIPFS_PATH=/data \

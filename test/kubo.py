@@ -139,6 +139,33 @@ try:
         print("API: Kubo's commands work")
     finally:
         node.kill()
+    # A name of ours, checked by Kubo.
+    import http.server, threading
+    record = []
+
+    class Router(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404)
+            self.end_headers()
+
+        def do_PUT(self):
+            record.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    router = http.server.HTTPServer(("127.0.0.1", 0), Router)
+    threading.Thread(target=router.serve_forever, daemon=True).start()
+    ENV["BIPFS_ROUTERS"] = f"http://127.0.0.1:{router.server_port}"
+    cid = run(BIN, "add", "-q", "-", data=b"a name").decode().strip()
+    name = run(BIN, "publish", cid).decode().split()[1][6:]
+    seen = run(KUBO, "name", "inspect", "--dump=false", "--verify=" + name, data=record[0]).decode()
+    assert "Valid: true" in seen and cid in seen, seen
+    checks += 1
+    print("IPNS: Kubo accepts our record")
     print(f"ok, {checks} comparisons")
 finally:
     shutil.rmtree(TMP, ignore_errors=True)

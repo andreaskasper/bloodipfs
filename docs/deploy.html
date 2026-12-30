@@ -56,8 +56,9 @@
 <p>The gateway is on <code>127.0.0.1:8080</code>, the peer port is not published, and the API is off. Commands work inside the container:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">docker-compose.yml</span></div>
 <pre data-lang="yaml">services:
   bloodipfs:
-    build: .
-    image: bloodipfs
+    image: ghcr.io/andreaskasper/bloodipfs:latest
+    # To build it yourself instead:
+    # build: .
     ports:
       # The gateway, for this machine only. Put a reverse proxy in front to show it to others.
       - "127.0.0.1:8080:8080"
@@ -83,7 +84,7 @@ docker compose exec bloodipfs bipfs stat</pre></div><p>For whole folders, mount 
 </section>
 <section id="systemd">
 <h2>systemd</h2>
-<div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<p>With a program from the <a href="https://github.com/andreaskasper/bloodipfs/releases">releases</a>, or one you built:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
 <pre data-lang="shell">sudo install build/bloodipfs /usr/local/bin/
 sudo ln -s bloodipfs /usr/local/bin/bipfs
 sudo useradd --system --home-dir /var/lib/bloodipfs --shell /usr/sbin/nologin bloodipfs
@@ -107,11 +108,11 @@ BIPFS_PUBLIC_SWARM=/ip4/203.0.113.7/tcp/4001</pre></div><p>In Docker, <code>BIPF
 </section>
 <section id="limits">
 <h2>Limits</h2>
-<ul><li><strong>File descriptors:</strong> keep <code>BIPFS_MAX_CONNECTIONS</code> and <code>BIPFS_MAX_PEERS</code> together below <code>ulimit -n</code>.</li><li><strong>Memory:</strong> a few megabytes, plus 52 bytes per block for the index. A terabyte in blocks of 1 MiB needs about 55 MB.</li><li><strong>CPU:</strong> gateway and peers share one core. <code>add</code>, <code>get</code> and <code>verify</code> use all of them.</li></ul>
+<ul><li><strong>File descriptors:</strong> keep <code>BIPFS_MAX_CONNECTIONS</code> and <code>BIPFS_MAX_PEERS</code> together below <code>ulimit -n</code>.</li><li><strong>Memory:</strong> a few megabytes, plus 52 bytes per block and gateway thread for the index. A terabyte in blocks of 1 MiB needs about 55 MB per thread. <code>BIPFS_THREADS=1</code> saves the rest.</li><li><strong>CPU:</strong> the gateway uses up to four cores, peers one. <code>add</code>, <code>get</code> and <code>verify</code> use all of them.</li></ul>
 </section>
 <section id="updates">
 <h2>Updates and backups</h2>
-<p>A restart loses nothing but open connections. The repository belongs on a local disk, as network filesystems are often careless with locks. The file <code>identity</code> is the private key of the node: include it in the backup, and never run two nodes with the same one.</p>
+<p>A restart loses nothing but open connections. The repository belongs on a local disk, as network filesystems are often careless with locks. The file <code>identity</code> and the folder <code>keys</code> hold private keys, and with them your IPNS names: include them in the backup, and never run two nodes with the same one.</p>
 </section>
   </div>
 </main>

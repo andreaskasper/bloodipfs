@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    name: Build for ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag and the program agree on the version
+        run: grep -q "VERSION: str = \"${GITHUB_REF_NAME#v}\"" src/main.blood
+      - name: Build
+        run: |
+          git clone -q --depth 1 --branch "v$BLOOD_VERSION" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
+          sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$BLOOD_VERSION"
+          export PATH="$HOME/.blood/bin:$PATH"
+          # Runs on any CPU of its kind. What makes hashing fast is found at run time.
+          (cd src && blood test && BLOOD_CPU=generic blood build --release --lto full -o ../build/bloodipfs)
+      - name: Test what will be published
+        run: |
+          python3 -W ignore test/e2e.py build/bloodipfs
+          python3 test/fetch.py build/bloodipfs
+      - name: Pack
+        run: |
+          name="bloodipfs-${GITHUB_REF_NAME#v}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$name/licenses"
+          cp build/bloodipfs README.md LICENSE deploy/bloodipfs.service "dist/$name/"
+          ln -s bloodipfs "dist/$name/bipfs"
+          ln -s bloodipfs "dist/$name/bloodfs"
+          # The binary contains parts of Blood and AWS-LC.
+          cp "$HOME"/.blood/default/THIRD-PARTY-NOTICES.md "$HOME"/.blood/default/UNICODE-LICENSE.txt "dist/$name/licenses/"
+          cp "$HOME"/.blood/default/LICENSE "dist/$name/licenses/LICENSE.blood"
+          cp "$HOME"/.cache/blood/v1/pkgs/native/*/licenses/* "dist/$name/licenses/"
+          tar -C dist --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.arch }}
+          path: dist/*.tar.gz
+      - name: Docker image
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tag="$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+          docker build --provenance=false --build-arg BLOOD_CPU=generic -t "$tag" .
+          docker push "$tag"
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: One image for both
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          v="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create -t "$IMAGE:$v" -t "$IMAGE:latest" "$IMAGE:$v-amd64" "$IMAGE:$v-arm64"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS --verify-tag --title "bloodipfs ${GITHUB_REF_NAME#v}" --notes-file "../docs/releases/${GITHUB_REF_NAME#v}.md"

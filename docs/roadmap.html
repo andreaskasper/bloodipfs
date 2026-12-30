@@ -51,15 +51,15 @@
 <h1 style="font-size:clamp(1.9rem,4vw,2.6rem)">Roadmap</h1>
 <p class="lede">One question decides here: does it make the node more useful without making it a second Kubo? Nothing below is a promise.</p>
 <h2>Done</h2>
-<ul><li>Files, folders and sharded folders with the same CIDs as Kubo</li><li>Packs with an index, safe against crashes, and a clean-up</li><li>CAR files, adding without copying, comparing folders</li><li>Trustless gateway and files by path, checked with the IPFS conformance suite</li><li>Fetching over HTTPS and Bitswap, serving over Bitswap</li><li>Announcements to IPNI</li><li>Names: DNSLink and IPNS, and whole websites by host</li><li>A part of Kubo&rsquo;s API, and Prometheus metrics</li></ul>
+<ul><li>Files, folders and sharded folders with the same CIDs as Kubo</li><li>Packs with an index, safe against crashes, and a clean-up</li><li>CAR files, adding without copying, comparing folders</li><li>Trustless gateway and files by path, checked with the IPFS conformance suite</li><li>Fetching over HTTPS and Bitswap, serving over Bitswap</li><li>Announcements to IPNI</li><li>Names: DNSLink and IPNS, reading and publishing, and whole websites by host</li><li>Fetching from all sources at once</li><li>bloodfs, the repository as a drive</li><li>Gateway on several cores</li><li>Releases and images for x86-64 and arm64</li><li>A part of Kubo&rsquo;s API, and Prometheus metrics</li></ul>
 </section>
 <section id="next">
 <h2>Likely next</h2>
-<div class="grid grid-2"><div class="card"><h3>Publishing IPNS names</h3><p>Reading works. Signing and renewing records of your own is the other half.</p></div><div class="card"><h3>Several event loops</h3><p>One per core, sharing the ports. The repository allows it already.</p></div><div class="card"><h3>Subdomain gateway</h3><p>An origin of its own for every CID, as sites with a name have it already.</p></div><div class="card"><h3>Parallel sources</h3><p>Ask several providers at once instead of one after the other.</p></div></div>
+<div class="grid grid-2"><div class="card"><h3>A drive that fetches</h3><p>Open a file that is not here yet, and wait a moment for it.</p></div><div class="card"><h3>Peers on several cores</h3><p>The gateway has it. Bitswap still runs on one.</p></div><div class="card"><h3>Subdomain gateway</h3><p>An origin of its own for every CID, as sites with a name have it already.</p></div><div class="card"><h3>Following names</h3><p>A node that keeps a mirror up to date by itself, without a timer.</p></div></div>
 </section>
 <section id="maybe">
 <h2>Under consideration</h2>
-<ul><li>QUIC, once Blood has it</li><li>Exporting folders as TAR</li><li>A block list for public gateways</li><li>Published images for amd64 and arm64</li><li>A filesystem on top, as a project of its own</li></ul>
+<ul><li>QUIC, once Blood has it</li><li>Exporting folders as TAR</li><li>A block list for public gateways</li><li>Writing through the drive</li></ul>
 </section>
 <section id="no">
 <h2>Rejected</h2>
