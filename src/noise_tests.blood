@@ -1,0 +1,41 @@
+namespace bloodipfs
+
+test "two sides agree on keys and identities" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("bipfs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("a")?)?
+        std.sys.Fs.make_dir_all(t.join("b")?)?
+        let ida = load_identity(t.join("a")?)?
+        let idb = load_identity(t.join("b")?)?
+        assert load_identity(t.join("a")?)?.public == ida.public && ida.public != idb.public
+        assert ida.peer_id().starts_with("12D3Koo")
+        let a = Handshake.new(true)?
+        let b = Handshake.new(false)?
+        for i in 0u64..3 {
+            let wire = std.bytes.Bytes.new()
+            if i % 2 == 0 {
+                assert a.speak(ida, mut wire)? && !b.speak(idb, mut wire)?
+                b.hear(wire.view_range(2, wire.len()))?
+            } else {
+                assert b.speak(idb, mut wire)?
+                a.hear(wire.view_range(2, wire.len()))?
+            }
+        }
+        assert std.bytes.eq(a.remote_key, public_key_pb(idb.public)) && std.bytes.eq(b.remote_key, public_key_pb(ida.public))
+        let (out, _) = a.split()
+        let (_, back) = b.split()
+        let sealed = std.bytes.Bytes.new()
+        out.seal(b"", b"hello", mut sealed)?
+        let plain = std.bytes.Bytes.new()
+        back.open(b"", sealed, mut plain)?
+        assert std.bytes.eq(plain, b"hello")
+        // A changed byte, or the same message twice, does not pass.
+        let bad = std.bytes.Bytes.new()
+        out.seal(b"", b"hello", mut bad)?
+        let twisted: Vec<u8> = bad.into_vec()
+        twisted[0] = twisted[0] ^ 1u8
+        assert (try back.open(b"", twisted, mut plain)).is_err()
+        assert (try back.open(b"", sealed, mut plain)).is_err()
+    }
+}

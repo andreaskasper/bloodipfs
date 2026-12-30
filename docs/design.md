@@ -1,0 +1,103 @@
+# Design
+
+What is decided, and why. The code is the reference for everything else.
+
+## Goals
+
+1. **The same CIDs as Kubo.** Everything follows the profile `unixfs-v1-2025`
+   (IPIP-499): CIDv1, SHA-256, raw leaves of 1 MiB, 1,024 links per node, balanced
+   trees, and folders that become a HAMT of 256 slots once their block would exceed
+   256 KiB. There are no switches for other parameters, because every switch is a
+   way to get a different CID for the same file.
+2. **Nothing leaves the machine by accident.** `add` never talks to the network,
+   `serve` listens on `127.0.0.1`, and `announce` is a command of its own.
+3. **Trust nobody.** Every block from outside is hashed before it is stored.
+4. **Fast because of less work,** not because of clever work.
+
+## Repository
+
+```
+~/.bloodipfs/
+├── state          # what counts, a few lines of text
+├── index.N        # sorted entries of 52 bytes: SHA-256, offset, pack, lengths
+├── packs/         # blocks, one after the other, up to 1 GiB per file
+├── pins           # one line per root: CID and name
+├── identity       # the Ed25519 seed of this node, mode 0600
+└── ipni/          # advertisements, once something was announced
+```
+
+A record in a pack is a header of 48 bytes and the block:
+
+| Offset | Bytes | |
+| ---: | ---: | --- |
+| 0 | 4 | `BPK1` |
+| 4 | 4 | kind: 0 the block itself, 1 a place in a file elsewhere (`--nocopy`) |
+| 8 | 4 | length of the block |
+| 12 | 4 | length of the body |
+| 16 | 32 | SHA-256 of the block |
+
+Numbers are little-endian. Packs hold blocks by hash, not by CID, so a block that
+goes by several codecs is stored once.
+
+**Committing.** A writer appends to the last pack, syncs it, and then replaces
+`state`, which names every pack and how much of it counts. A crash at any point
+leaves the old state in force, and whatever lies behind the committed end is
+overwritten next time. Blocks newer than the index are found by reading the
+headers of the last pack. From 4,096 such blocks on, or an eighth of the index,
+they are merged into a new index file.
+
+**One writer, any number of readers.** Writers take a lock file. Readers never
+wait: they look at `state` again and take over what changed. A running node sees
+new files within a quarter of a second, without being told.
+
+**Cleaning up** copies what is still needed out of packs with garbage into new
+packs and leaves the others alone. The old files are deleted once the new state is
+in force; a node that still sends from one keeps its descriptor until it is done.
+
+## Reading and writing files
+
+Adding a file runs in rounds over a fixed set of buffers: read chunks on all
+cores, hash them, claim room in a pack, write them there. Small files go through
+the same rounds together, so a folder of 50,000 files is not 50,000 round trips.
+
+Whatever the command line reads, it hashes again. The gateway does not: `sendfile`
+moves blocks from a pack to the socket without the program ever seeing them.
+`verify` checks the whole repository, and clients of a trustless gateway check
+blocks anyway.
+
+## The node
+
+One thread and one poller for the gateway and all peers. The API has a second
+thread, because it waits for slow clients and disks. The protocol code for peers
+(`peer.blood`, `noise.blood`) does no I/O: bytes go in and bytes come out, which
+keeps it testable without a network.
+
+From the outside in, a peer connection is TCP, Noise XX, Yamux, and then identify,
+ping or Bitswap 1.2 per stream.
+
+## The network
+
+**Finding.** `fetch` asks a delegated router (`/routing/v1`) who has a CID. It
+prefers providers that speak HTTP, then peers over Bitswap, then the gateways in
+`BIPFS_GATEWAYS`. From a stranger's answer it only uses names over HTTPS and
+public addresses, so that nobody can point this node at machines in its own
+network.
+
+**Being found.** `announce` writes a chain of signed advertisements that indexers
+such as cid.contact read from the gateway. This needs no DHT and no constant
+renewal: an advertisement stays valid until it is withdrawn.
+
+## Why no DHT
+
+A node in the DHT keeps hundreds of connections open and has to repeat its
+provider records every day. That is most of the traffic, the memory and the code
+of a full node. Delegated routing and IPNI do the job with one request each. The
+price is that somebody runs these services; both can be replaced by a setting.
+
+## Cryptography
+
+TLS is AWS-LC. Between peers, X25519, ChaCha20-Poly1305, Ed25519 and SHA-256 come
+from Blood's standard library, which calls them unaudited. The Noise handshake on
+top is part of this repository and was tested against go-libp2p. What travels
+there is public by design: blocks for anybody who knows their CID. The worst case
+is an observer who sees which ones.

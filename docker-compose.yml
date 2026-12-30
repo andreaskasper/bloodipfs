@@ -1,0 +1,24 @@
+services:
+  bloodipfs:
+    build: .
+    image: bloodipfs
+    ports:
+      # The gateway, for this machine only. Put a reverse proxy in front to show it to others.
+      - "127.0.0.1:8080:8080"
+      # Peers. Everybody who gets here and knows a CID can fetch it. Uncomment when you want that.
+      # - "4001:4001"
+    environment:
+      BIPFS_TRUSTLESS: 0
+      # BIPFS_PUBLIC_URL: https://ipfs.example.com
+      # BIPFS_PUBLIC_SWARM: /ip4/203.0.113.7/tcp/4001
+    volumes:
+      - data:/data
+    ulimits:
+      nofile: 65536
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+volumes:
+  data:

@@ -1,0 +1,308 @@
+/// The secure channel of libp2p: Noise XX with X25519, ChaCha20-Poly1305 and SHA-256, and the
+/// Ed25519 identity behind it.
+namespace bloodipfs
+
+/// This node's long-term key.
+pub struct Identity {
+    priv seed: [u8; 32],
+    pub public: [u8; 32],
+    /// Where others can reach this node, as binary multiaddresses.
+    pub addresses: Vec<Vec<u8>>,
+}
+
+/// Reads the key of a repository, or makes one.
+pub fn load_identity(dir: str) -> Identity needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno, RepoError } {
+    let path: str = "$dir/identity"
+    if !std.sys.Fs.exists(path)? {
+        let seed: [u8; 32] = std.crypto.ed25519_keygen()?
+        // Only for its owner from the first byte on.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.new"), .Truncate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, seed)?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.rename("$path.new", path)?
+    }
+    let raw = std.sys.Fs.read(path)?
+    if raw.len() != 32 { fail RepoError { what: "$path is damaged" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 { seed[i] = raw[i] }
+    Identity { seed, public: std.crypto.ed25519_public(seed), addresses: [] }
+}
+
+/// The protobuf form of an Ed25519 public key.
+pub fn public_key_pb(key: [u8; 32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x08\x01\x12\x20")
+    out.push_bytes(key)
+    out
+}
+
+pub fn Identity.sign(id: Identity, message: [u8]) -> [u8; 64] { std.crypto.ed25519_sign_bytes(id.seed, message) }
+
+/// The peer ID as bytes: short keys as they are, long ones hashed.
+pub fn peer_id_of(key_pb: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if key_pb.len <= 42 {
+        out.push(0u8)
+        out.push(key_pb.len.to_u8())
+        out.push_bytes(key_pb)
+    } else {
+        out.push(0x12u8)
+        out.push(32u8)
+        out.push_bytes(std.crypto.sha256(key_pb))
+    }
+    out
+}
+
+pub fn Identity.peer_id(id: Identity) -> str { base58(peer_id_of(public_key_pb(id.public))) }
+
+@derive(Copy)
+pub struct Cipher { key: [u8; 32], n: u64 }
+
+priv fn nonce_of(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0u64..8 { out[4 + i] = ((n >> (i * 8)) & 255).to_u8() }
+    out
+}
+
+pub fn Cipher.seal(mut c: Cipher, aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { Corrupt } {
+    std.crypto.chacha20_poly1305_seal(c.key, nonce_of(c.n), aad, plain, mut out) catch { _ => fail Corrupt { what: "message size" } }
+    c.n += 1
+}
+
+pub fn Cipher.open(mut c: Cipher, aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { Corrupt } {
+    if sealed.len < 16 { fail Corrupt { what: "encrypted message" } }
+    std.crypto.chacha20_poly1305_open(c.key, nonce_of(c.n), aad, sealed, mut out) catch { _ => fail Corrupt { what: "encrypted message" } }
+    c.n += 1
+}
+
+priv const NOISE_NAME: [u8; 32] = b"Noise_XX_25519_ChaChaPoly_SHA256"
+priv const SIGN_PREFIX: str = "noise-libp2p-static-key:"
+
+pub struct Handshake {
+    priv h: [u8; 32],
+    priv ck: [u8; 32],
+    priv cipher: Option<Cipher>,
+    /// Ephemeral and static secrets of this side.
+    priv e: [u8; 32],
+    priv s: [u8; 32],
+    /// The other side's public keys, once known.
+    priv re: [u8; 32],
+    priv rs: [u8; 32],
+    dialer: bool,
+    /// Messages sent and received so far.
+    step: u64,
+    /// The other side's public key as protobuf.
+    remote_key: Vec<u8>,
+}
+
+pub fn Handshake.new(dialer: bool) -> Handshake needs { std.sys.Random } fails { std.os.Errno } {
+    let zero: [u8; 32] = [0u8; 32]
+    let hs = Handshake {
+        h: NOISE_NAME, ck: NOISE_NAME, cipher: .None, e: std.crypto.ed25519_keygen()?, s: std.crypto.ed25519_keygen()?, re: zero, rs: zero, dialer, step: 0,
+        remote_key: [],
+    }
+    hs.mix_hash(b"")
+    hs
+}
+
+priv fn Handshake.mix_hash(mut x: Handshake, data: [u8]) {
+    let s = std.crypto.Sha256.new()
+    s.update(x.h)
+    s.update(data)
+    x.h = s.finish()
+}
+
+priv fn hkdf2(ck: [u8; 32], ikm: [u8]) -> ([u8; 32], [u8; 32]) {
+    let temp: [u8; 32] = std.crypto.hmac_sha256(ck, ikm)
+    let a: [u8; 32] = std.crypto.hmac_sha256(temp, b"\x01")
+    let two = std.bytes.Bytes.new()
+    two.push_bytes(a)
+    two.push_byte(2u8)
+    (a, std.crypto.hmac_sha256(temp, two))
+}
+
+priv fn Handshake.mix_key(mut x: Handshake, secret: [u8; 32], public: [u8; 32]) fails { Corrupt } {
+    let shared: [u8; 32] = std.crypto.x25519_shared(secret, public) catch { _ => fail Corrupt { what: "key exchange" } }
+    let (ck, k) = hkdf2(x.ck, shared)
+    x.ck = ck
+    x.cipher = .Some(Cipher { key: k, n: 0 })
+}
+
+priv fn Handshake.push_sealed(mut x: Handshake, plain: [u8], mut out: std.bytes.Bytes) fails { Corrupt } {
+    let from: u64 = out.len()
+    if x.cipher is .Some(c0) {
+        let c: Cipher = c0
+        c.seal(x.h, plain, mut out)?
+        x.cipher = .Some(c)
+    } else { out.push_bytes(plain) }
+    x.mix_hash(out.view_range(from, out.len()))
+}
+
+priv fn Handshake.open_sealed(mut x: Handshake, sealed: [u8]) -> std.bytes.Bytes fails { Corrupt } {
+    let out = std.bytes.Bytes.new()
+    if x.cipher is .Some(c0) {
+        let c: Cipher = c0
+        c.open(x.h, sealed, mut out)?
+        x.cipher = .Some(c)
+    } else { out.push_bytes(sealed) }
+    x.mix_hash(sealed)
+    out
+}
+
+/// Proves that the static key of this connection belongs to the identity.
+priv fn Handshake.payload(x: Handshake, id: Identity) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.new()
+    text.push_str(SIGN_PREFIX)
+    text.push_bytes(std.crypto.x25519_public(x.s))
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, 0x0au8, public_key_pb(id.public))
+    push_field(mut out, 0x12u8, id.sign(text))
+    out
+}
+
+priv fn Handshake.check_payload(mut x: Handshake, body: [u8]) fails { Corrupt } {
+    let key: Vec<u8> = []
+    let sig: Vec<u8> = []
+    let at: u64 = 0
+    while at < body.len {
+        let f = next_field(body, mut at)?
+        if f.num == 1 && f.is_bytes { key = body[f.from..f.to].to_vec() }
+        if f.num == 2 && f.is_bytes { sig = body[f.from..f.to].to_vec() }
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_str(SIGN_PREFIX)
+    text.push_bytes(x.rs)
+    if !check_signature(key, text, sig)? { fail Corrupt { what: "peer's signature" } }
+    x.remote_key = move key
+}
+
+/// Checks a signature by a libp2p key: Ed25519 or RSA.
+pub fn check_signature(key_pb: [u8], text: [u8], sig: [u8]) -> bool fails { Corrupt } {
+    let kind: u64 = 99
+    let raw: Vec<u8> = []
+    let at: u64 = 0
+    while at < key_pb.len {
+        let f = next_field(key_pb, mut at)?
+        if f.num == 1 { kind = f.value }
+        if f.num == 2 && f.is_bytes { raw = key_pb[f.from..f.to].to_vec() }
+    }
+    if kind == 1 && raw.len() == 32 && sig.len == 64 { return std.crypto.ed25519_verify_bytes(Digest.at(raw, 0).raw, text, sig) is .Valid }
+    if kind == 0 {
+        let (n, e) = rsa_key(raw)?
+        return try { tls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(text), sig)?; true } catch { _ => false }
+    }
+    fail Corrupt { what: "peer's key type, only Ed25519 and RSA are supported" }
+}
+
+/// Enters a DER element with this tag and returns where its content ends.
+priv fn der_enter(b: [u8], mut at: u64, tag: u8) -> u64 fails { Corrupt } {
+    if at + 2 > b.len || b[at] != tag { fail Corrupt { what: "RSA key" } }
+    let len: u64 = b[at + 1].to_u64()
+    at += 2
+    if len >= 128 {
+        let width: u64 = len - 128
+        if width == 0 || width > 4 || width > b.len - at { fail Corrupt { what: "RSA key" } }
+        len = 0
+        for _ in 0..width {
+            len = (len << 8) | b[at].to_u64()
+            at += 1
+        }
+    }
+    if len > b.len - at { fail Corrupt { what: "RSA key" } }
+    at + len
+}
+
+/// Modulus and exponent of a DER public key (SubjectPublicKeyInfo).
+priv fn rsa_key(b: [u8]) -> (Vec<u8>, Vec<u8>) fails { Corrupt } {
+    let at: u64 = 0
+    let _ = der_enter(b, mut at, 0x30u8)?
+    at = der_enter(b, mut at, 0x30u8)?
+    let _ = der_enter(b, mut at, 0x03u8)?
+    // No unused bits in the bit string.
+    if at >= b.len || b[at] != 0u8 { fail Corrupt { what: "RSA key" } }
+    at += 1
+    let _ = der_enter(b, mut at, 0x30u8)?
+    let parts: Vec<Vec<u8>> = []
+    for _ in 0u64..2 {
+        let end = der_enter(b, mut at, 0x02u8)?
+        while at < end && b[at] == 0u8 { at += 1 }
+        parts.push(b[at..end].to_vec())
+        at = end
+    }
+    let bits: u64 = parts[0].len() * 8
+    if bits < 2_048 || bits > 8_192 || parts[1].len() == 0 || parts[1].len() > 4 { fail Corrupt { what: "RSA key size" } }
+    (parts[0].clone(), parts[1].clone())
+}
+
+/// Writes this side's next message, if it is its turn, with the length in front.
+pub fn Handshake.speak(mut x: Handshake, id: Identity, mut wire: std.bytes.Bytes) -> bool fails { Corrupt } {
+    if x.step > 2 || (x.step % 2 == 0) != x.dialer { return false }
+    let out = std.bytes.Bytes.new()
+    let e_pub: [u8; 32] = std.crypto.x25519_public(x.e)
+    match x.step {
+        0 => {
+            out.push_bytes(e_pub)
+            x.mix_hash(e_pub)
+            x.push_sealed(b"", mut out)?
+        },
+        1 => {
+            out.push_bytes(e_pub)
+            x.mix_hash(e_pub)
+            x.mix_key(x.e, x.re)?
+            x.push_sealed(std.crypto.x25519_public(x.s), mut out)?
+            x.mix_key(x.s, x.re)?
+            let p = x.payload(id)
+            x.push_sealed(p, mut out)?
+        },
+        _ => {
+            x.push_sealed(std.crypto.x25519_public(x.s), mut out)?
+            x.mix_key(x.s, x.re)?
+            let p = x.payload(id)
+            x.push_sealed(p, mut out)?
+        },
+    }
+    x.step += 1
+    wire.push_u16_be(out.len().to_u16())
+    wire.push_bytes(out)
+    true
+}
+
+/// Takes in the other side's next message.
+pub fn Handshake.hear(mut x: Handshake, m: [u8]) fails { Corrupt } {
+    if x.step > 2 || (x.step % 2 == 0) == x.dialer { fail Corrupt { what: "handshake order" } }
+    match x.step {
+        0 => {
+            if m.len < 32 { fail Corrupt { what: "handshake" } }
+            x.re = Digest.at(m, 0).raw
+            x.mix_hash(x.re)
+            let _ = x.open_sealed(m[32..])?
+        },
+        1 => {
+            if m.len < 96 { fail Corrupt { what: "handshake" } }
+            x.re = Digest.at(m, 0).raw
+            x.mix_hash(x.re)
+            x.mix_key(x.e, x.re)?
+            x.rs = Digest.at(x.open_sealed(m[32..80])?, 0).raw
+            x.mix_key(x.e, x.rs)?
+            let p = x.open_sealed(m[80..])?
+            x.check_payload(p)?
+        },
+        _ => {
+            if m.len < 64 { fail Corrupt { what: "handshake" } }
+            x.rs = Digest.at(x.open_sealed(m[0..48])?, 0).raw
+            x.mix_key(x.e, x.rs)?
+            let p = x.open_sealed(m[48..])?
+            x.check_payload(p)?
+        },
+    }
+    x.step += 1
+}
+
+/// The ciphers of a finished handshake: for sending and for receiving.
+pub fn Handshake.split(x: Handshake) -> (Cipher, Cipher) {
+    let (a, b) = hkdf2(x.ck, b"")
+    let first = Cipher { key: a, n: 0 }
+    let second = Cipher { key: b, n: 0 }
+    if x.dialer { (first, second) } else { (second, first) }
+}

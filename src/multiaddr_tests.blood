@@ -1,0 +1,8 @@
+namespace bloodipfs
+
+test "multiaddresses" {
+    assert encode_multiaddr("/ip4/127.0.0.1/tcp/4001") == .Some(b"\x04\x7f\x00\x00\x01\x06\x0f\xa1".to_vec())
+    assert encode_multiaddr("/dns4/a.b/tcp/443/https") == .Some(b"\x36\x03a.b\x06\x01\xbb\xbb\x03".to_vec())
+    assert encode_multiaddr("/ip6/::1/tcp/1") == .Some(b"\x29\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x06\x00\x01".to_vec())
+    for bad in ["", "x", "/ip4", "/ip4/1.2.3/tcp/1", "/ip4/1.2.3.4/tcp/99999", "/foo/bar", "/dns//tcp/1"] { assert encode_multiaddr(bad) is .None }
+}

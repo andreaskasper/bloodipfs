@@ -1,0 +1,24 @@
+[Unit]
+Description=bloodipfs IPFS node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/bloodipfs serve
+Environment=BLOODIPFS_PATH=/var/lib/bloodipfs
+# Settings go into this file, one NAME=value per line.
+EnvironmentFile=-/etc/default/bloodipfs
+User=bloodipfs
+StateDirectory=bloodipfs
+StateDirectoryMode=0750
+LimitNOFILE=65536
+Restart=always
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

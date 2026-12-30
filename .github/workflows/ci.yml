@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Tracks src/package.blood and the Dockerfile.
+  BLOOD_VERSION: "0.0.28"
+  KUBO_VERSION: "v0.40.1"
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Install Blood and Kubo
+        run: |
+          git clone -q --depth 1 --branch "v$BLOOD_VERSION" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
+          sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          curl -fsSL "https://github.com/ipfs/kubo/releases/download/$KUBO_VERSION/kubo_${KUBO_VERSION}_linux-${{ matrix.arch }}.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+      - name: Check, test, build
+        working-directory: src
+        run: |
+          blood check
+          blood test
+          blood build --release -o ../build/bloodipfs
+      - name: End to end
+        run: python3 -W ignore test/e2e.py build/bloodipfs
+      - name: Same CIDs as Kubo
+        run: python3 test/kubo.py build/bloodipfs "$RUNNER_TEMP/kubo/ipfs"
+      - name: Bitswap with Kubo
+        run: python3 test/peers.py build/bloodipfs "$RUNNER_TEMP/kubo/ipfs"
+      - name: Announcements, read by IPNI's own library
+        run: |
+          (cd test/ipni && go build -o ../../build/ipnicheck .)
+          python3 test/announce.py build/bloodipfs build/ipnicheck
+      - name: IPFS gateway conformance
+        run: sh test/conformance.sh build/bloodipfs
+
+  network:
+    # Other people's servers decide whether this passes, so it never fails the build.
+    name: Fetch from the public network
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          git clone -q --depth 1 --branch "v$BLOOD_VERSION" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
+          sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$BLOOD_VERSION"
+          cd src && "$HOME/.blood/bin/blood" build --release -o ../build/bloodipfs
+      - name: Through routers and gateways
+        run: timeout 120 build/bloodipfs fetch bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi
+      - name: From peers, over Bitswap
+        run: timeout 120 python3 test/public_peers.py build/bloodipfs
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t bloodipfs .
+      - name: Smoke test
+        run: |
+          docker run -d --name bipfs -p 8080:8080 bloodipfs
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8080/health
+          cid=$(echo hello | docker exec -i bipfs bipfs add -q -)
+          sleep 1
+          test "$(curl -fsS "http://127.0.0.1:8080/ipfs/$cid")" = hello
+          docker stop bipfs
+          test "$(docker inspect -f '{{.State.ExitCode}}' bipfs)" = 0

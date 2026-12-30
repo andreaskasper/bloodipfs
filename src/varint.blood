@@ -1,0 +1,42 @@
+/// Unsigned LEB128, as multiformats and protobuf use it.
+namespace bloodipfs
+
+/// Bytes that do not follow a format.
+@derive(Eq, Show)
+pub struct Corrupt { what: str }
+
+/// Reads a varint at `at` and moves past it. Multiformats allow nine bytes, protobuf ten; both
+/// must fit 64 bits.
+pub fn read_varint(b: [u8], mut at: u64) -> u64 fails { Corrupt } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while at < b.len {
+        let x: u64 = b[at].to_u64()
+        at += 1
+        if shift == 63 && x > 1 { fail Corrupt { what: "varint" } }
+        out |= (x & 127) << shift
+        if x < 128 { return out }
+        shift += 7
+        if shift > 63 { fail Corrupt { what: "varint" } }
+    }
+    fail Corrupt { what: "varint" }
+}
+
+pub fn push_varint(mut out: std.bytes.Bytes, n: u64) {
+    let x: u64 = n
+    while x >= 128 {
+        out.push_byte(((x & 127) | 128).to_u8())
+        x = x >> 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+pub fn varint_len(n: u64) -> u64 {
+    let x: u64 = n >> 7
+    let len: u64 = 1
+    while x > 0 {
+        len += 1
+        x = x >> 7
+    }
+    len
+}

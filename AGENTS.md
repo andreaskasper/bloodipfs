@@ -1,0 +1,5 @@
+This is a Blood package; the code is in `src/`. Run `blood guide` for the language and `blood guide std` for signatures.
+After edits run `blood check`, `blood lint` and `blood test` in `src/`, then `python3 test/e2e.py build/bloodipfs` from the root.
+CIDs must stay identical to Kubo's: run `python3 test/kubo.py build/bloodipfs /path/to/ipfs` after touching `import.blood`, `node.blood` or `car.blood`, and `test/peers.py` after `noise.blood`, `peer.blood` or `dial.blood`.
+`sh test/conformance.sh build/bloodipfs` runs IPFS' own gateway suite. `docs/design.md` explains the repository format and why things are the way they are.
+Nothing may reach the network unless the user asks for it: `add` stays local, `serve` listens on 127.0.0.1, `announce` is its own command.

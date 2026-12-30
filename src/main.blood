@@ -1,0 +1,159 @@
+/// Finds the repository, runs a command and turns failures into messages.
+namespace bloodipfs
+
+pub const VERSION: str = "0.1.0"
+
+priv fn repo_dir() -> str needs { std.sys.Env } fails { Usage } {
+    if std.sys.Env.var("BLOODIPFS_PATH") is .Some(p) { if !p.is_empty() { return p } }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Usage { what: "set BLOODIPFS_PATH to a folder" } }
+    "$home/.bloodipfs"
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc, NodeSys, http.Client, http.HostLookup }
+    fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let cmd: str = if args.len() > 0 { args[0].clone() } else { "help" }
+    let rest: Vec<str> = args.slice(std.num.min<u64>(1, args.len()), args.len())
+    match cmd {
+        "help" | "--help" | "-h" => { std.sys.Stdio.write_out(HELP)?; return 0 },
+        "version" | "--version" => { std.sys.Stdio.write_out("bloodipfs $VERSION\n")?; return 0 },
+        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" => {},
+        _ => fail Usage { what: "unknown command $cmd" },
+    }
+    let dir = repo_dir()?
+    // Reading from a repository that is not there is an error, writing to it creates it.
+    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "id" { init_repo(dir)? }
+    let store = Store.open(dir)?
+    defer store.close()
+    match cmd {
+        "add" => cmd_add(mut store, rest)?,
+        "cat" => cmd_cat(store, rest)?,
+        "get" => cmd_get(store, rest)?,
+        "ls" => cmd_ls(store, rest)?,
+        "diff" => cmd_diff(store, rest)?,
+        "pin" => cmd_pin(mut store, rest)?,
+        "car" => cmd_car(mut store, rest)?,
+        "stat" => cmd_stat(store)?,
+        "verify" => { if !cmd_verify(mut store, rest)? { return 1 } },
+        "serve" => cmd_serve(mut store)?,
+        "fetch" => cmd_fetch(mut store, rest, sources(), load_identity(dir)?)?,
+        "announce" => cmd_announce(mut store, rest, load_identity(dir)?, setting("BIPFS_PUBLIC_URL", ""), urls("BIPFS_INDEXERS", "https://cid.contact"))?,
+        "id" => std.sys.Stdio.write_out("${load_identity(dir)?.peer_id()}\n")?,
+        "gc" => {
+            let r = store.collect()?
+            std.sys.Stdio.write_out("deleted ${r.blocks} blocks, freed ${human(r.bytes)}\n")?
+        },
+        "block" => {
+            if rest.len() != 1 { fail Usage { what: "block needs one CID" } }
+            std.sys.Stdio.write_out(store.need(parse_cid(rest[0])?)?)?
+        },
+        _ => std.sys.Stdio.write_out("repository in $dir\n")?,
+    }
+    0
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name).unwrap_or(fallback.clone()) }
+
+/// An address like `127.0.0.1:8080` from the environment, or nothing for `off`.
+priv fn address(name: str, fallback: str) -> Option<std.sys.SocketAddr> needs { std.sys.Env } fails { Usage } {
+    let raw = setting(name, fallback)
+    if raw == "off" { return .None }
+    .Some(std.sys.SocketAddr.parse(raw) catch { std.Malformed { .. } => fail Usage { what: "$name must be an address like 127.0.0.1:8080, or off" } })
+}
+
+/// `serve` with its failure as text, as the tasks around it want no failures of their own.
+priv fn try_serve(mut store: Store, options: NodeOptions, move id: Identity, signals: std.sys.SignalWatcher, now: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys } {
+    try {
+        serve(mut store, options, move id, signals, now)?
+        .None
+    } catch {
+        RepoError { what } => .Some(what.clone()),
+        std.sys.IoError { path, kind } => .Some("$path: $kind"),
+    }
+}
+
+priv fn cmd_serve(mut store: Store)
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno, RepoError, Usage } {
+    let .Some(max) = parse_decimal(setting("BIPFS_MAX_CONNECTIONS", "1000")) else { fail Usage { what: "BIPFS_MAX_CONNECTIONS must be a number" } }
+    let .Some(peers) = parse_decimal(setting("BIPFS_MAX_PEERS", "256")) else { fail Usage { what: "BIPFS_MAX_PEERS must be a number" } }
+    let options = NodeOptions {
+        gateway: address("BIPFS_GATEWAY", "127.0.0.1:8080")?, swarm: address("BIPFS_SWARM", "127.0.0.1:4001")?, trustless: setting("BIPFS_TRUSTLESS", "0") == "1", max_conns: max,
+        max_peers: peers,
+    }
+    let id = load_identity(store.dir)?
+    for a in setting("BIPFS_PUBLIC_SWARM", "").split(",") {
+        if a.trim().is_empty() { continue }
+        let .Some(raw) = encode_multiaddr(a.trim()) else { fail Usage { what: "BIPFS_PUBLIC_SWARM must hold addresses like /ip4/1.2.3.4/tcp/4001" } }
+        id.addresses.push(raw)
+    }
+    // Without a setting, the address this node listens on is the best guess, unless it means "all".
+    if id.addresses.len() == 0 && options.swarm is .Some(a) {
+        let ip: str = a.ip().text()
+        if ip != "0.0.0.0" && ip != "::" { if encode_multiaddr("/${if a.is_v4() { "ip4" } else { "ip6" }}/$ip/tcp/${a.port()}") is .Some(raw) { id.addresses.push(raw.clone()) } }
+    }
+    // Before any other thread exists, so that all of them leave these signals to the event loop.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let api: i32 = -1
+    if address("BIPFS_API", "127.0.0.1:5001")? is .Some(a) {
+        api = std.os.into_raw(move std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 64 })?)
+        lend(api) { fd => std.sys.Net.set_nonblocking(fd, true)? }
+        std.sys.Stdio.eprintln("bloodipfs: API on http://${a.text()}/api/v0/")
+        let ip: str = a.ip().text()
+        if !ip.starts_with("127.") && ip != "::1" {
+            std.sys.Stdio.eprintln("bloodipfs: careful, everybody who reaches the API can add and unpin")
+        }
+    }
+    defer if api >= 0 { close_raw(api) }
+    let dir: str = store.dir.clone()
+    let own = load_identity(dir)?
+    let now: u64 = std.sys.Clock.now() / 1_000_000_000
+    if api < 0 { return serve(mut store, options, move id, signals, now)? }
+    scope {
+        // The API waits for slow clients and disks. The gateway should not.
+        let t = fork { serve_api(dir, api, own) }
+        let r = try_serve(mut store, options, move id, signals, now)
+        std.tasks.Task.cancel(move t)
+        if r is .Some(what) { fail RepoError { what: what.clone() } }
+    }
+}
+
+/// A comma-separated list of URLs, without slashes at the end.
+priv fn urls(name: str, fallback: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for part in setting(name, fallback).split(",") {
+        let u: str = part.trim()
+        while u.ends_with("/") { u = u[0..u.len() - 1].clone() }
+        if !u.is_empty() { out.push(u) }
+    }
+    out
+}
+
+priv fn sources() -> Sources needs { std.sys.Env } {
+    Sources { gateways: urls("BIPFS_GATEWAYS", "https://trustless-gateway.link"), routers: urls("BIPFS_ROUTERS", "https://delegated-ipfs.dev"), peers: [] }
+}
+
+priv fn complain(s: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodipfs: $s"); 1 }
+
+pub fn main() -> u8 {
+    // Plain HTTP and private addresses are for gateways the user names. What strangers suggest is
+    // filtered in `http_base`.
+    let web = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        std.sys.Host, std.os.Libc, NodeSys, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(web),
+    } {
+        try { run(std.os.args())? } catch {
+            Usage { what } => { let _ = complain("$what; see `bipfs help`"); 2 },
+            // Whoever reads our output may stop early.
+            std.sys.IoError { path, kind } => if kind is .BrokenPipe { 0 } else { complain("$path: $kind") },
+            std.os.Errno { code } => complain("system error $code"),
+            RepoError { what } => complain(what),
+            NotHere { cid } => complain("$cid is not here; `bipfs fetch` gets it from the network"),
+            Corrupt { what } => complain("damaged or unsupported: $what"),
+            BadCid { text, why } => complain("\"$text\": $why"),
+            BadPath { what } => complain(what),
+        }
+    }
+}

@@ -1,0 +1,153 @@
+/// Just enough HTTP/1.x to read requests without a body, in place.
+namespace bloodipfs
+
+pub const MAX_HEAD: u64 = 16_384
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Head, Options }
+
+/// Where a request's parts lie in the received bytes.
+@derive(Copy, Eq, Show)
+pub struct Request {
+    method: Method,
+    path: std.bytes.Span,
+    query: std.bytes.Span,
+    accept: std.bytes.Span,
+    range: std.bytes.Span,
+    if_range: std.bytes.Span,
+    if_none_match: std.bytes.Span,
+    cache_control: std.bytes.Span,
+    keep_alive: bool,
+    /// HTTP/1.0 knows no chunked answers.
+    old: bool,
+    /// Where the next request starts.
+    end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Parsed {
+    Partial,
+    /// Answer with this status and close.
+    Refused { status: u16 },
+    Done { req: Request },
+}
+
+@inline
+priv fn span(from: u64, to: u64) -> std.bytes.Span { std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() } }
+
+@inline
+pub fn slice_of(buf: [u8], s: std.bytes.Span) -> [u8] from { buf } { buf[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
+
+/// Compares ASCII letters without case; `lower` is lower case already.
+pub fn same_word(raw: [u8], lower: [u8]) -> bool {
+    if raw.len != lower.len { return false }
+    for i in 0..raw.len { if std.text.ascii_lower(raw[i]) != lower[i] { return false } }
+    true
+}
+
+/// Reads the request that starts at `from`.
+pub fn parse_request(buf: [u8], from: u64) -> Parsed requires from <= buf.len {
+    let blank: u64 = std.bytes.find(buf, from, buf.len, b"\r\n\r\n")
+    if blank == buf.len { return if buf.len - from >= MAX_HEAD { .Refused { status: 431 } } else { .Partial } }
+    if blank - from > MAX_HEAD { return .Refused { status: 431 } }
+    let head: [u8] = buf[from..blank]
+    let method: Method = if std.bytes.starts_with(head, b"GET ") { .Get } else if std.bytes.starts_with(head, b"HEAD ") { .Head }
+        else if std.bytes.starts_with(head, b"OPTIONS ") { .Options } else { return .Refused { status: 405 } }
+    let line: u64 = std.bytes.find_byte(buf, from, blank, '\r')
+    let target: u64 = from + (match method { .Get => 4, .Head => 5, .Options => 8 })
+    // " HTTP/1.x"
+    if line < target + 10 || !std.bytes.eq(buf[line - 9..line - 1], b" HTTP/1.") { return .Refused { status: 400 } }
+    let stop: u64 = line - 9
+    if buf[target] != '/' || std.bytes.find_byte(buf, target, stop, ' ') != stop { return .Refused { status: 400 } }
+    let mark: u64 = std.bytes.find_byte(buf, target, stop, '?')
+    let none = span(stop, stop)
+    let old: bool = buf[line - 1] == '0'
+    let req = Request {
+        method, path: span(target, mark), query: if mark < stop { span(mark + 1, stop) } else { none }, accept: none, range: none, if_range: none,
+        if_none_match: none, cache_control: none, keep_alive: !old, old, end: blank + 4,
+    }
+    let at: u64 = line + 2
+    while at < blank {
+        let end: u64 = std.bytes.find_byte(buf, at, blank, '\r')
+        let colon: u64 = std.bytes.find_byte(buf, at, end, ':')
+        let name: [u8] = buf[at..colon]
+        let v: u64 = std.num.min<u64>(colon + 1, end)
+        while v < end && (buf[v] == ' ' || buf[v] == '\t') { v += 1 }
+        let value = span(v, end)
+        if same_word(name, b"connection") {
+            if same_word(buf[v..end], b"close") { req.keep_alive = false }
+            else if same_word(buf[v..end], b"keep-alive") { req.keep_alive = true }
+        }
+        else if same_word(name, b"accept") { req.accept = value }
+        else if same_word(name, b"range") { req.range = value }
+        else if same_word(name, b"if-range") { req.if_range = value }
+        else if same_word(name, b"if-none-match") { req.if_none_match = value }
+        else if same_word(name, b"cache-control") { req.cache_control = value }
+        else if (same_word(name, b"content-length") && !std.bytes.eq(buf[v..end], b"0")) || same_word(name, b"transfer-encoding") {
+            // Nothing here takes a body, and guessing where it ends would desynchronise a proxy.
+            return .Refused { status: 400 }
+        }
+        at = std.num.min<u64>(end + 2, blank)
+    }
+    .Done { req }
+}
+
+/// The value of `key` in a query, percent-decoded, or nothing.
+pub fn query_value(query: [u8], key: [u8]) -> Option<str> {
+    let at: u64 = 0
+    while at < query.len {
+        let end: u64 = std.bytes.find_byte(query, at, query.len, '&')
+        let eq: u64 = std.bytes.find_byte(query, at, end, '=')
+        if std.bytes.eq(query[at..eq], key) {
+            let out: str = ""
+            std.enc.push_percent_decode_form_lossy(mut out, std.text.from_utf8_lossy(query[std.num.min<u64>(eq + 1, end)..end]))
+            return .Some(out)
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// Decodes `%xx` in a path, which may yield any bytes.
+pub fn decode_path(raw: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        if raw[i] == '%' {
+            if i + 2 >= raw.len { return .None }
+            let .Some(hi) = std.enc.hex_nibble(raw[i + 1]) else { return .None }
+            let .Some(lo) = std.enc.hex_nibble(raw[i + 2]) else { return .None }
+            out.push((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push(raw[i])
+            i += 1
+        }
+    }
+    .Some(move out)
+}
+
+/// What a `Range` header asks of a body of `size` bytes.
+@derive(Copy, Eq, Show)
+pub enum Ranged { Whole, Part { from: u64, to: u64 }, Impossible }
+
+/// One range is honoured. Several, or something unreadable, get the whole body, as RFC 9110 allows.
+pub fn parse_range(v: [u8], size: u64) -> Ranged {
+    if !std.bytes.starts_with(v, b"bytes=") { return .Whole }
+    // Of several ranges only the first is answered, which HTTP allows.
+    let r: [u8] = v[6..std.bytes.find_byte(v, 6, v.len, ',')]
+    let dash: u64 = std.bytes.find_byte(r, 0, r.len, '-')
+    if dash == r.len { return .Whole }
+    let a = parse_decimal(r[0..dash])
+    let z = parse_decimal(r[dash + 1..])
+    if dash == 0 {
+        let .Some(n) = z else { return .Whole }
+        if n == 0 || size == 0 { return .Impossible }
+        return .Part { from: size - std.num.min<u64>(n, size), to: size }
+    }
+    let .Some(from) = a else { return .Whole }
+    if dash + 1 < r.len && z is .None { return .Whole }
+    if from >= size { return .Impossible }
+    let to: u64 = if z is .Some(last) { if last < from { return .Whole }; std.num.min<u64>(last, size - 1) + 1 } else { size }
+    .Part { from, to }
+}

@@ -1,0 +1,35 @@
+namespace bloodipfs
+
+test "only names over HTTPS become sources" {
+    assert http_base("/dns/a.example/tcp/443/https") == .Some("https://a.example")
+    assert http_base("/dns4/a.example/tcp/8443/tls/http") == .Some("https://a.example:8443")
+    assert http_base("/dns4/a.example/https") == .Some("https://a.example")
+    for bad in ["", "/", "/ip4/10.0.0.1/tcp/443/https", "/dns/10.0.0.1/tcp/443/https", "/dns/localhost/tcp/443/https", "/dns/a.example/tcp/80/http",
+        "/dns/a.example/tcp/443/wss", "/dns/a.example/tcp/0/https", "/dns/a@b.example/tcp/443/https", "/dns/a.example/tcp/443", "/dns/a.example/udp/443/quic-v1"] {
+        assert http_base(bad) == .None
+    }
+}
+
+test "routing answers" {
+    let id: str = "12D3KooWB8mxtEb8qn1Yc75FKsAPgs8Lst8nXHgXWGwXFEGyP14A"
+    let body = "{\"Providers\":[{\"ID\":\"$id\",\"Addrs\":[\"/dns/a.example/tcp/443/https\",\"/ip4/10.0.0.1/tcp/4001\",\"/ip4/8.8.4.4/tcp/4001\",\"/ip4/8.8.8.8/tcp/4001\"]},{\"Schema\":\"peer\"},{\"Addrs\":[\"/dns/a.example/tcp/443/https\"]}]}"
+    let got = parse_providers(body)
+    assert got.web == ["https://a.example"]
+    assert got.peers.len() == 1 && got.peers[0].host == "8.8.4.4" && got.peers[0].id == id
+    for junk in ["{}", "nonsense", r#"{"Providers":null}"#, r#"{"Providers":[1,{"Addrs":7,"ID":3}]}"#] {
+        assert parse_providers(junk).web.len() == 0 && parse_providers(junk).peers.len() == 0
+    }
+}
+
+test "peer addresses" {
+    let id: str = "12D3KooWB8mxtEb8qn1Yc75FKsAPgs8Lst8nXHgXWGwXFEGyP14A"
+    let .Some(p) = parse_peer("/ip4/1.2.3.4/tcp/4001/p2p/$id", "") else { assert false; return }
+    assert p.host == "1.2.3.4" && p.port == 4001u16 && p.id == id && p.is_public() && !p.trusted
+    assert parse_peer("/dns4/a.example/tcp/4001", id) is .Some(_)
+    for bad in ["", "/ip4/1.2.3.4/tcp/4001", "/ip4/1.2.3.4/udp/4001/quic-v1/p2p/$id", "/ip4/1.2.3.4/tcp/443/wss/p2p/$id", "/ip4/1.2.3.4/tcp/0/p2p/$id", "/ip4/1.2.3.4/tcp/4001/p2p/x/p2p-circuit"] {
+        assert parse_peer(bad, "") is .None
+    }
+    for host in ["10.0.0.1", "127.0.0.1", "192.168.1.1", "169.254.1.1", "::1", "fd00::1", "localhost", "nas.local"] {
+        assert !PeerAddress { host: host.clone(), port: 1, id: "" }.is_public()
+    }
+}

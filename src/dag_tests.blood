@@ -1,0 +1,66 @@
+namespace bloodipfs
+
+test "murmur3 places names where Kubo expects them" {
+    // From the reference implementation of MurmurHash3 x64-128, first half.
+    assert murmur3(b"") == 0
+    assert murmur3(b"hello") == 0xcbd8a7b341bd9b02
+    assert murmur3(b"The quick brown fox jumps over the lazy dog") == 0xe34bbc7bbc071b6c
+    assert shard_slot(0xe34bbc7bbc071b6c, 0, 256) == .Some(0xe3)
+    assert shard_slot(0xe34bbc7bbc071b6c, 7, 256) == .Some(0x6c)
+    assert shard_slot(0xe34bbc7bbc071b6c, 8, 256) == .None
+    assert shard_prefix_len(256) == 2 && shard_prefix_len(1024) == 3 && shard_prefix_len(16) == 1
+}
+
+test "nodes survive the trip" {
+    let c = Cid.of(RAW, digest_of(b"x"))
+    let links: Vec<Link> = [Link { cid: c.copy_of(), name: b"a".to_vec(), size: 1 }, Link { cid: c.copy_of(), name: [], size: 300 }]
+    let b = encode_node(links, folder_data())
+    let sum: u64 = 4
+    for l in links { sum += l.wire_len() }
+    assert b.len() == sum
+    let n = decode_node(b)?
+    assert n.links.len() == 2 && n.links[0].cid == c && n.links[1].size == 300 && n.data == folder_data()
+    let (found, data) = find_link(b, b"a")?
+    assert found is .Some(f) && f == c && std.bytes.eq(data, folder_data())
+    let (none, _) = find_link(b, b"b")?
+    assert none is .None
+    for cut in 1..b.len() - 1 { let _ = try decode_node(b.view_range(0, cut)) }
+}
+
+test "damaged nodes never do more than fail" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let links: Vec<Link> = [Link { cid: Cid.of(RAW, digest_of(b"x")), name: b"name".to_vec(), size: 70_000 }]
+    let good: Vec<u8> = encode_node(links, file_data(70_000, [70_000])).into_vec()
+    for _ in 0..500 {
+        let bad = good.clone()
+        for _ in 0..1 + r.below(4) { bad[r.below(bad.len())] = (r.next() & 255).to_u8() }
+        if (try decode_node(bad)) is .Ok(n) { let _ = try decode_unixfs(n.data) }
+        let _ = try cbor_links(bad)
+        let _ = try links_of(Cid.of(DAG_JSON, digest_of(bad)), bad)
+    }
+    assert decode_node(good)?.links.len() == 1
+}
+
+test "links in CBOR and JSON" {
+    let c = Cid.of(RAW, digest_of(b"x"))
+    let b = std.bytes.Bytes.new()
+    // {"a": [1, link], "b": "text"}
+    b.push_bytes(b"\xa2\x61a\x82\x01\xd8\x2a\x58\x25\x00")
+    c.push_bytes(mut b)
+    b.push_bytes(b"\x61b\x64text")
+    assert cbor_links(b)? == [c.copy_of()]
+    assert cbor_step(b, b"/a/1/more", 0)? == .Some((c.copy_of(), 4))
+    assert cbor_step(b, b"/a/0", 0)? == .None && cbor_step(b, b"/c", 0)? == .None
+    let j = "{\"a\":[1,{\"/\":\"${c.text()}\"}],\"b\":{\"/\":{\"bytes\":\"aa\"}}}"
+    assert links_of(Cid.of(DAG_JSON, digest_of(j)), j)? == [c.copy_of()]
+    assert json_step(j, b"/a/1", 0)? == .Some((c.copy_of(), 4))
+}
+
+test "entity-bytes" {
+    assert entity_range("0:*", 100) == .Some((0, 100))
+    assert entity_range("5:9", 100) == .Some((5, 10))
+    assert entity_range("-10:*", 100) == .Some((90, 100))
+    assert entity_range("5:-1", 100) == .Some((5, 100))
+    assert entity_range("-200:*", 100) == .Some((0, 100))
+    for bad in ["", "5", "a:b", ":", "1:", "--1:*"] { assert entity_range(bad, 100) is .None }
+}

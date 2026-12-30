@@ -1,0 +1,568 @@
+/// Blocks on disk: append-only packs, a sorted index over them, and a small state file that says how
+/// much of both counts.
+///
+/// A block is written behind the committed end of a pack, synced, and only then named by a new state
+/// file. Whatever a crash leaves behind that point does not exist for a reader, and the next writer
+/// overwrites it. One process writes at a time; readers never wait.
+namespace bloodipfs
+
+/// A record is this header and then its body.
+///   0  magic "BPK1"     4  kind      8  length of the block    12  length of the body    16  SHA-256
+pub const HEADER: u64 = 48
+priv const MAGIC: u32 = 0x314b5042
+priv const KIND_DATA: u32 = 0
+/// The body names a place in a file outside the repository.
+priv const KIND_REF: u32 = 1
+
+/// The largest block taken from anywhere: what Kubo and Bitswap accept.
+pub const MAX_BLOCK: u64 = 2_097_152
+priv const PACK_LIMIT: u64 = 1_073_741_824
+priv const ENTRY: u64 = 52
+/// Blocks a start may have to read from the packs before they move into the index.
+priv const TAIL_MAX: u64 = 4_096
+
+/// The repository cannot do what was asked.
+@derive(Eq, Show)
+pub struct RepoError { what: str }
+
+/// Where a block's body is.
+@derive(Copy, Eq, Show)
+pub struct Place { at: u64, pack: u32, len: u32, body: u32, is_ref: bool }
+
+priv struct Pack { num: u32, len: u64, fd: i32 }
+
+pub struct Store {
+    pub dir: str,
+    priv gen: u64,
+    priv next_pack: u32,
+    priv index_num: u64,
+    /// The index covers everything before this point.
+    priv indexed_pack: u32,
+    priv indexed_at: u64,
+    priv packs: Vec<Pack>,
+    /// Sorted entries: digest, offset, pack, length, body length with the kind on top.
+    priv index: Vec<u8>,
+    priv tail: std.SecureMap<Digest, Place>,
+    /// Descriptors of packs that are gone but may still be on their way to somebody.
+    priv retired: Vec<i32>,
+    priv state_seen: std.time.Timestamp,
+    priv state_inode: u64,
+    /// The lock file while this process writes, or -1.
+    priv lock_fd: i32,
+    priv dirty: bool,
+}
+
+/// Runs `f` with a descriptor that stays open.
+@inline
+pub fn lend<R>(raw: i32, f: |std.os.Fd| -> R from { f } fails E) -> R fails E {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    f(fd)?
+}
+
+priv fn put_u32(mut h: [u8], at: u64, x: u32) {
+    for i in 0u64..4 { h[at + i] = ((x >> (i * 8).to_u32()) & 255u32).to_u8() }
+}
+
+pub fn put_header(mut h: [u8], len: u64, body: u64, is_ref: bool, d: Digest) requires h.len >= HEADER {
+    put_u32(mut h, 0, MAGIC)
+    put_u32(mut h, 4, if is_ref { KIND_REF } else { KIND_DATA })
+    put_u32(mut h, 8, len.to_u32())
+    put_u32(mut h, 12, body.to_u32())
+    for i in 0u64..32 { h[16 + i] = d.raw[i] }
+}
+
+priv fn pack_path(dir: str, num: u32) -> str { "$dir/packs/${num}.pack" }
+
+/// Creates the folders and an empty state, or leaves an existing repository alone.
+pub fn init_repo(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    if std.sys.Fs.exists("$dir/state")? { return }
+    if std.sys.Fs.exists(dir)? && std.sys.Fs.list(dir)?.len() > 0 {
+        fail RepoError { what: "$dir is neither empty nor a bloodipfs repository" }
+    }
+    std.sys.Fs.make_dir_all("$dir/packs")?
+    std.sys.Fs.write_durable("$dir/state", std.bytes.of_str("bloodipfs 1\ngen 0\nnext 1\nindex 0\nindexed 0 0\n"), .Stable)?
+}
+
+pub fn Store.open(dir: str) -> Store needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, RepoError } {
+    if !std.sys.Fs.exists("$dir/state")? { fail RepoError { what: "no repository in $dir; `bipfs init` creates one" } }
+    let s = Store {
+        dir: dir.clone(), gen: 0, next_pack: 1, index_num: 0, indexed_pack: 0, indexed_at: 0, packs: [], index: [],
+        tail: std.SecureMap.with_key(std.crypto.SipKey.random()?), retired: [], state_seen: std.time.Timestamp { ns: 0 }, state_inode: 0,
+        lock_fd: -1, dirty: false,
+    }
+    s.read_state()?
+    s
+}
+
+priv fn number(parts: Vec<str>, i: u64) -> u64 fails { RepoError } {
+    if parts.get_view(i) is .Some(t) { if parse_decimal(t) is .Some(n) { return n } }
+    fail RepoError { what: "the state file is damaged" }
+}
+
+/// Decimal digits only; `None` on anything else.
+pub fn parse_decimal(raw: [u8]) -> Option<u64> {
+    if raw.len == 0 || raw.len > 19 { return .None }
+    let n: u64 = 0
+    for b in raw {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Looks at the state file again and takes over what other processes committed.
+pub fn Store.refresh(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let st = std.sys.Fs.stat("${s.dir}/state")?
+    if st.inode == s.state_inode && st.modified == s.state_seen { return }
+    s.read_state()?
+}
+
+priv fn Store.read_state(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    // A clean-up may take files away between the state and the opening of what it names.
+    for _ in 0..20 {
+        s.try_state() catch {
+            std.sys.IoError { path, kind } => {
+                if kind is .NotFound { continue }
+                fail std.sys.IoError { path: path.clone(), kind }
+            },
+            _ => ?,
+        }
+        return
+    }
+    fail RepoError { what: "files are missing from ${s.dir}" }
+}
+
+priv fn Store.try_state(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let path: str = "${s.dir}/state"
+    let st = std.sys.Fs.stat(path)?
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail RepoError { what: "the state file is damaged" }, _ => ? }
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0] != "bloodipfs 1" { fail RepoError { what: "${s.dir} was written by another version" } }
+    let packs: Vec<Pack> = []
+    let gen: u64 = 0
+    let next: u64 = 1
+    let index_num: u64 = 0
+    let ip: u64 = 0
+    let ia: u64 = 0
+    for line in lines[1..] {
+        let p = line.split(" ")
+        match p[0] {
+            "gen" => { gen = number(p, 1)? },
+            "next" => { next = number(p, 1)? },
+            "index" => { index_num = number(p, 1)? },
+            "indexed" => { ip = number(p, 1)?; ia = number(p, 2)? },
+            "pack" => packs.push(Pack { num: number(p, 1)?.to_u32(), len: number(p, 2)?, fd: -1 }),
+            _ => fail RepoError { what: "the state file is damaged" },
+        }
+    }
+    let fresh: bool = index_num != s.index_num || s.gen == 0
+    let index: Vec<u8> = []
+    if fresh && index_num > 0 {
+        index = std.sys.Fs.read("${s.dir}/index.$index_num")?
+        if index.len() % ENTRY != 0 { fail RepoError { what: "the index is damaged; `bipfs verify --reindex` rebuilds it" } }
+    }
+    // Keep what is open, open what is new.
+    let opened: Vec<i32> = []
+    errdefer close_all(opened)
+    for i in 0..packs.len() {
+        packs[i].fd = s.fd_of(packs[i].num)
+        if packs[i].fd < 0 {
+            packs[i].fd = std.os.into_raw(move std.sys.Fs.open(pack_path(s.dir, packs[i].num), .ReadWrite)?)
+            opened.push(packs[i].fd)
+        }
+    }
+    // New records: from where the index ends, or from where this process stopped reading.
+    let from_pack: u32 = ip.to_u32()
+    let from_at: u64 = ia
+    if !fresh && s.packs.len() > 0 {
+        from_pack = s.packs[s.packs.len() - 1].num
+        from_at = s.packs[s.packs.len() - 1].len
+    }
+    if fresh { s.tail.clear() }
+    for p in packs {
+        if p.num < from_pack { continue }
+        scan(p, if p.num == from_pack { from_at } else { 0 }, mut s.tail)?
+    }
+    for old in s.packs { if !packs.any({ p => p.num == old.num }) { s.retired.push(old.fd) } }
+    s.packs = move packs
+    if fresh { s.index = move index }
+    s.gen = std.num.max<u64>(gen, 1)
+    s.next_pack = next.to_u32()
+    s.index_num = index_num
+    s.indexed_pack = ip.to_u32()
+    s.indexed_at = ia
+    s.state_seen = st.modified
+    s.state_inode = st.inode
+}
+
+priv fn close_all(fds: [i32]) needs { std.sys.Fs } { for fd in fds { std.sys.Fs.close_quiet(move std.os.from_raw(fd)) } }
+
+/// Reads the headers of a pack from `from` to its committed end.
+priv fn scan(p: Pack, from: u64, mut into: std.SecureMap<Digest, Place>) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let at: u64 = from
+    let h = std.bytes.Bytes.with_capacity(HEADER)
+    while at < p.len {
+        h.clear()
+        let got = lend(p.fd) { fd => std.sys.Fs.read_at(fd, at, HEADER, mut h)? }
+        let rec = if got == HEADER { read_header(h, at, p.num) } else { Option<(Digest, Place)>.None }
+        let .Some((d, place)) = rec else { fail RepoError { what: "pack ${p.num} is damaged at byte $at" } }
+        at = place.at + place.body.to_u64()
+        into.insert(d, place)
+    }
+}
+
+priv fn read_header(h: [u8], at: u64, pack: u32) -> Option<(Digest, Place)> {
+    let kind: u32 = std.bytes.load_u32_le(h, 4)
+    if std.bytes.load_u32_le(h, 0) != MAGIC || kind > KIND_REF { return .None }
+    .Some((Digest.at(h, 16), Place {
+        at: at + HEADER, pack, len: std.bytes.load_u32_le(h, 8), body: std.bytes.load_u32_le(h, 12), is_ref: kind == KIND_REF,
+    }))
+}
+
+priv fn Store.fd_of(s: Store, pack: u32) -> i32 {
+    let lo: u64 = 0
+    let hi: u64 = s.packs.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if s.packs[mid].num < pack { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < s.packs.len() && s.packs[lo].num == pack { s.packs[lo].fd } else { -1 }
+}
+
+pub fn Store.find(s: Store, d: Digest) -> Option<Place> {
+    if s.tail.get_view(d) is .Some(p) { return .Some(p) }
+    let lo: u64 = 0
+    let hi: u64 = s.index.len() / ENTRY
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let at: u64 = mid * ENTRY
+        match std.bytes.cmp(s.index.view_of()[at..at + 32], d.raw) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => return .Some(entry_place(s.index, at)),
+        }
+    }
+    .None
+}
+
+priv fn entry_place(b: [u8], at: u64) -> Place {
+    let body: u32 = std.bytes.load_u32_le(b, at + 48)
+    Place {
+        at: std.bytes.load_u64_le(b, at + 32), pack: std.bytes.load_u32_le(b, at + 40), len: std.bytes.load_u32_le(b, at + 44),
+        body: body & 0x7fff_ffffu32, is_ref: body >> 31 == 1u32,
+    }
+}
+
+priv fn push_entry(mut out: std.bytes.Bytes, d: Digest, p: Place) {
+    out.push_bytes(d.raw)
+    out.push_u64_le(p.at)
+    out.push_u32_le(p.pack)
+    out.push_u32_le(p.len)
+    out.push_u32_le(p.body | (if p.is_ref { 0x8000_0000u32 } else { 0u32 }))
+}
+
+pub fn Store.count(s: Store) -> u64 { s.index.len() / ENTRY + s.tail.len() }
+
+/// Bytes in all packs.
+pub fn Store.disk_size(s: Store) -> u64 {
+    let n: u64 = 0
+    for p in s.packs { n += p.len }
+    n
+}
+
+/// Every block and its place.
+pub fn Store.each(s: Store, f: |Digest, Place| -> () fails E) fails E {
+    let at: u64 = 0
+    while at < s.index.len() {
+        f(Digest.at(s.index, at), entry_place(s.index, at))?
+        at += ENTRY
+    }
+    s.tail.for_each({ d, p => f(d, p)? })
+}
+
+/// The descriptor of the pack a block lies in, for `sendfile`.
+pub fn Store.raw_fd(s: Store, p: Place) -> i32 { s.fd_of(p.pack) }
+
+/// Appends a block's bytes to `out` without checking them.
+pub fn Store.read_place(s: Store, p: Place, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    if p.is_ref { return s.read_ref(p, mut out)? }
+    let got = lend(s.fd_of(p.pack)) { fd => std.sys.Fs.read_at(fd, p.at, p.len.to_u64(), mut out)? }
+    if got != p.len.to_u64() { fail RepoError { what: "pack ${p.pack} ends early" } }
+}
+
+/// The file a block without a copy lives in, and where.
+@derive(Eq, Show)
+pub struct Source { path: str, at: u64, size: u64, modified: i64 }
+
+pub fn encode_source(src: Source) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(24 + src.path.len())
+    out.push_u64_le(src.at)
+    out.push_u64_le(src.size)
+    out.push_u64_le(src.modified.cast_unsigned())
+    out.push_str(src.path)
+    out
+}
+
+pub fn Store.source_of(s: Store, p: Place) -> Source needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let b = std.bytes.Bytes.with_capacity(p.body.to_u64())
+    let _ = lend(s.fd_of(p.pack)) { fd => std.sys.Fs.read_at(fd, p.at, p.body.to_u64(), mut b)? }
+    if b.len() < 24 || b.len() != p.body.to_u64() { fail RepoError { what: "pack ${p.pack} ends early" } }
+    Source {
+        at: std.bytes.load_u64_le(b, 0), size: std.bytes.load_u64_le(b, 8), modified: std.bytes.load_u64_le(b, 16).cast_signed(),
+        path: std.text.from_utf8_lossy(b.view_range(24, b.len())),
+    }
+}
+
+priv fn Store.read_ref(s: Store, p: Place, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let src = s.source_of(p)?
+    let fd = std.sys.Fs.open(src.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let got = std.sys.Fs.read_at(fd, src.at, p.len.to_u64(), mut out)?
+    if got != p.len.to_u64() { fail RepoError { what: "${src.path} has changed since it was added" } }
+}
+
+/// The bytes of a block, checked against its hash, or nothing if it is not here.
+pub fn Store.load(s: Store, c: Cid) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let d: Digest = match c.hash {
+        .Inline(v) => return .Some(std.bytes.Bytes.from_vec(v.clone())),
+        .Sha256(d) => d,
+    }
+    let .Some(p) = s.find(d) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(p.len.to_u64())
+    s.read_place(p, mut out)?
+    s.check(p, d, out)?
+    .Some(move out)
+}
+
+/// Compares what was read from `p` with the hash it should have.
+pub fn Store.check(s: Store, p: Place, d: Digest, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    if digest_of(data) == d { return }
+    if p.is_ref { fail RepoError { what: "${s.source_of(p)?.path} has changed since it was added" } }
+    fail RepoError { what: "block ${Cid.of(RAW, d).text()} is damaged on disk" }
+}
+
+pub fn Store.has(s: Store, c: Cid) -> bool { match c.hash { .Inline(_) => true, .Sha256(d) => s.find(d) is .Some(_) } }
+
+/// Takes the write lock, waiting for whoever has it, and catches up with the last commit.
+pub fn Store.lock(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    if s.lock_fd >= 0 { return }
+    let fd = std.sys.Fs.open("${s.dir}/lock", .ReadWriteCreate)?
+    let r = try std.sys.Fs.lock(fd, .Exclusive)
+    if r is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    s.lock_fd = std.os.into_raw(move fd)
+    s.refresh()?
+}
+
+/// Gives the lock back. Uncommitted blocks are forgotten.
+pub fn Store.unlock(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    if s.lock_fd < 0 { return }
+    if s.dirty {
+        s.dirty = false
+        s.gen = 0
+        s.read_state()?
+    }
+    std.sys.Fs.close_quiet(move std.os.from_raw(s.lock_fd))
+    s.lock_fd = -1
+}
+
+/// Finds room for a new block and claims it. The caller writes header and body to the returned place
+/// (the header sits `HEADER` bytes before it) before the next commit.
+pub fn Store.claim(mut s: Store, d: Digest, len: u64, body: u64, is_ref: bool) -> Place
+    needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    if s.lock_fd < 0 { fail RepoError { what: "not locked" } }
+    if len > MAX_BLOCK || body > MAX_BLOCK { fail RepoError { what: "a block of $len bytes is too large" } }
+    let n: u64 = s.packs.len()
+    if n == 0 || s.packs[n - 1].len + HEADER + body > PACK_LIMIT {
+        let num: u32 = s.next_pack
+        let fd = std.sys.Fs.open(pack_path(s.dir, num), .ReadWriteCreateTrunc)?
+        s.packs.push(Pack { num, len: 0, fd: std.os.into_raw(move fd) })
+        s.next_pack = num + 1u32
+        n += 1
+    }
+    let at: u64 = s.packs[n - 1].len + HEADER
+    s.packs[n - 1].len = at + body
+    s.dirty = true
+    let p = Place { at, pack: s.packs[n - 1].num, len: len.to_u32(), body: body.to_u32(), is_ref }
+    s.tail.insert(d, p)
+    p
+}
+
+/// Writes header and body, which `rec` holds in this order.
+pub fn write_record(raw_fd: i32, p: Place, rec: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    lend(raw_fd) { fd =>
+        while done < rec.len { done += std.sys.Fs.write_at(fd, p.at - HEADER + done, rec[done..])? }
+    }
+}
+
+/// Stores a block unless it is here already. The caller vouches for `d`.
+pub fn Store.put(mut s: Store, d: Digest, data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    if s.find(d) is .Some(_) { return false }
+    let p = s.claim(d, data.len, data.len, false)?
+    let rec = std.bytes.Bytes.zeroed(HEADER)
+    put_header(mut rec.slice_mut(0, HEADER), data.len, data.len, false, d)
+    rec.push_bytes(data)
+    write_record(s.fd_of(p.pack), p, rec)?
+    true
+}
+
+/// Stores where a block can be read instead of the block.
+pub fn Store.put_ref(mut s: Store, d: Digest, len: u64, src: Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    // A second look at a file that moved or changed should win over the old reference.
+    if s.find(d) is .Some(p) { if !p.is_ref || s.source_of(p)? == src { return false } }
+    let body = encode_source(src)
+    let p = s.claim(d, len, body.len(), true)?
+    let rec = std.bytes.Bytes.zeroed(HEADER)
+    put_header(mut rec.slice_mut(0, HEADER), len, body.len(), true, d)
+    rec.push_bytes(body)
+    write_record(s.fd_of(p.pack), p, rec)?
+    true
+}
+
+/// Makes everything stored so far permanent.
+pub fn Store.commit(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    if !s.dirty { return }
+    for p in s.packs {
+        if p.num >= s.indexed_pack { lend(p.fd) { fd => std.sys.Fs.sync(fd, .Stable)? } }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${s.dir}/packs"))?
+    let old: u64 = s.index_num
+    if s.tail.len() > std.num.max<u64>(TAIL_MAX, s.index.len() / ENTRY / 8) { s.merge_index()? }
+    s.write_state()?
+    if s.index_num != old && old > 0 { std.sys.Fs.remove("${s.dir}/index.$old") catch { std.sys.IoError { .. } => {} } }
+    s.dirty = false
+}
+
+priv fn Store.merge_index(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh: Vec<(Digest, Place)> = Vec.with_capacity(s.tail.len())
+    s.tail.for_each({ d, p => fresh.push((d, p)) })
+    fresh.sort_by { a, b => a.0.cmp_to(b.0) }
+    let out = std.bytes.Bytes.with_capacity(s.index.len() + fresh.len() * ENTRY)
+    let at: u64 = 0
+    for f in fresh {
+        let from: u64 = at
+        // An entry of the same block gives way: the tail is newer.
+        while at < s.index.len() && std.bytes.cmp(s.index.view_of()[at..at + 32], f.0.raw) is .Less { at += ENTRY }
+        out.push_bytes(s.index.view_of()[from..at])
+        if at < s.index.len() && std.bytes.eq(s.index.view_of()[at..at + 32], f.0.raw) { at += ENTRY }
+        push_entry(mut out, f.0, f.1)
+    }
+    out.push_bytes(s.index.view_of()[at..])
+    s.index_num += 1
+    std.sys.Fs.write_durable("${s.dir}/index.${s.index_num}", out, .Stable)?
+    s.index = out.into_vec()
+    s.tail.clear()
+    let last: Pack = s.packs[s.packs.len() - 1]
+    s.indexed_pack = last.num
+    s.indexed_at = last.len
+}
+
+priv fn Store.write_state(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.gen += 1
+    let t: str = "bloodipfs 1\ngen ${s.gen}\nnext ${s.next_pack}\nindex ${s.index_num}\nindexed ${s.indexed_pack} ${s.indexed_at}\n"
+    for p in s.packs { t.push("pack ${p.num} ${p.len}\n") }
+    let path: str = "${s.dir}/state"
+    std.sys.Fs.write_durable(path, t, .Stable)?
+    let st = std.sys.Fs.stat(path)?
+    s.state_seen = st.modified
+    s.state_inode = st.inode
+}
+
+/// Forgets the index and reads every header again.
+pub fn Store.reindex(mut s: Store) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    s.lock()?
+    s.tail.clear()
+    s.index = []
+    for p in s.packs { scan(p, 0, mut s.tail)? }
+    let old: u64 = s.index_num
+    if s.packs.len() > 0 { s.merge_index()? }
+    s.write_state()?
+    if old > 0 { std.sys.Fs.remove("${s.dir}/index.$old") catch { std.sys.IoError { .. } => {} } }
+    s.unlock()?
+}
+
+priv fn fd_in(packs: [Pack], num: u32) -> i32 {
+    for p in packs { if p.num == num { return p.fd } }
+    -1
+}
+
+/// What a clean-up achieved.
+@derive(Copy, Eq, Show)
+pub struct Swept { blocks: u64, bytes: u64 }
+
+/// Drops every block that `keep` turns down. Packs without garbage stay as they are, the others are
+/// copied over without it.
+pub fn Store.sweep(mut s: Store, keep: |Digest| -> bool) -> Swept needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    s.lock()?
+    let before: u64 = s.disk_size()
+    let live: Vec<(Digest, Place)> = []
+    let used: Map<u32, u64> = Map.new()
+    let blocks: u64 = 0
+    s.each({ d, p =>
+        if keep(d) {
+            live.push((d, p))
+            used.insert(p.pack, (used.get_cloned(p.pack) ?? 0) + HEADER + p.body.to_u64())
+        } else { blocks += 1 }
+    })
+    let old: Vec<Pack> = std.mem.replace(mut s.packs, [])
+    let gone: Vec<Pack> = []
+    for p in move old { if (used.get_cloned(p.num) ?? 0) == p.len { s.packs.push(move p) } else { gone.push(move p) } }
+    if gone.len() == 0 {
+        s.unlock()?
+        return Swept { blocks: 0, bytes: 0 }
+    }
+    live.sort_by { a, b => if a.1.pack != b.1.pack { a.1.pack.cmp(b.1.pack) } else { a.1.at.cmp(b.1.at) } }
+    // New packs only: the last kept one must not grow, or a crash would leave its end undefined.
+    let kept: Vec<Pack> = std.mem.replace(mut s.packs, [])
+    s.tail.clear()
+    s.index = []
+    let buf = std.bytes.Bytes.new()
+    for l in live {
+        let from: i32 = fd_in(gone, l.1.pack)
+        if from < 0 {
+            s.tail.insert(l.0, l.1)
+            continue
+        }
+        buf.clear()
+        let want: u64 = HEADER + l.1.body.to_u64()
+        let got = lend(from) { fd => std.sys.Fs.read_at(fd, l.1.at - HEADER, want, mut buf)? }
+        if got != want { fail RepoError { what: "pack ${l.1.pack} ends early" } }
+        let p = s.claim(l.0, l.1.len.to_u64(), l.1.body.to_u64(), l.1.is_ref)?
+        write_record(s.fd_of(p.pack), p, buf)?
+    }
+    for p in move kept { s.packs.push(move p) }
+    s.packs.sort_by { a, b => a.num.cmp(b.num) }
+    for p in s.packs { lend(p.fd) { fd => std.sys.Fs.sync(fd, .Stable)? } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${s.dir}/packs"))?
+    let was: u64 = s.index_num
+    if s.packs.len() > 0 { s.merge_index()? } else { s.index_num = 0; s.indexed_pack = 0; s.indexed_at = 0 }
+    s.write_state()?
+    s.dirty = false
+    if was > 0 { std.sys.Fs.remove("${s.dir}/index.$was") catch { std.sys.IoError { .. } => {} } }
+    for g in gone {
+        std.sys.Fs.remove(pack_path(s.dir, g.num)) catch { std.sys.IoError { .. } => {} }
+        s.retired.push(g.fd)
+    }
+    s.unlock()?
+    Swept { blocks, bytes: before - s.disk_size() }
+}
+
+/// Closes packs that are gone, once nobody reads from them.
+pub fn Store.close_retired(mut s: Store) needs { std.sys.Fs } {
+    close_all(s.retired)
+    s.retired.clear()
+}
+
+pub fn Store.has_retired(s: Store) -> bool { s.retired.len() > 0 }
+
+pub fn Store.close(mut s: Store) needs { std.sys.Fs } {
+    s.close_retired()
+    for p in s.packs { std.sys.Fs.close_quiet(move std.os.from_raw(p.fd)) }
+    s.packs.clear()
+    if s.lock_fd >= 0 { std.sys.Fs.close_quiet(move std.os.from_raw(s.lock_fd)) }
+    s.lock_fd = -1
+}

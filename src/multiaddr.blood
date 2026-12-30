@@ -1,0 +1,48 @@
+/// Multiaddresses in the binary form that peers and indexers exchange.
+namespace bloodipfs
+
+/// Encodes an address like `/ip4/1.2.3.4/tcp/4001` or `/dns4/example.com/tcp/443/https`.
+pub fn encode_multiaddr(text: str) -> Option<Vec<u8>> {
+    let p = text.split("/")
+    if p.len() < 3 || !p[0].is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < p.len() {
+        let name: str = p[i].clone()
+        i += 1
+        let flag: u64 = match name { "https" => 443, "tls" => 448, "http" => 480, "ws" => 477, "wss" => 478, _ => 0 }
+        if flag > 0 {
+            push_varint(mut out, flag)
+            continue
+        }
+        if i >= p.len() { return .None }
+        let value: str = p[i].clone()
+        i += 1
+        match name {
+            "ip4" => {
+                let ip = std.sys.Ipv4Addr.parse(value) catch { _ => return .None }
+                out.push_byte(4u8)
+                out.push_u32_be(ip.bits())
+            },
+            "ip6" => {
+                let ip = std.sys.Ipv6Addr.parse(value) catch { _ => return .None }
+                out.push_byte(41u8)
+                out.push_bytes(ip.octets())
+            },
+            "tcp" | "udp" => {
+                let .Some(port) = parse_decimal(value) else { return .None }
+                if port > 65_535 { return .None }
+                push_varint(mut out, if name == "tcp" { 6 } else { 273 })
+                out.push_u16_be(port.to_u16())
+            },
+            "dns" | "dns4" | "dns6" => {
+                if value.is_empty() { return .None }
+                push_varint(mut out, match name { "dns" => 53, "dns4" => 54, _ => 55 })
+                push_varint(mut out, value.len())
+                out.push_str(value)
+            },
+            _ => return .None,
+        }
+    }
+    .Some(out.into_vec())
+}

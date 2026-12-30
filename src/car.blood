@@ -1,0 +1,121 @@
+/// CAR files: blocks one after the other, each behind its length and CID. Version 1 is written,
+/// versions 1 and 2 are read.
+namespace bloodipfs
+
+/// A CAR's first bytes, which name its root.
+pub fn car_header(root: Cid) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"\xa2\x65roots\x81\xd8\x2a")
+    let n: u64 = root.byte_len() + 1
+    if n < 24 { body.push_byte((0x40 | n).to_u8()) } else {
+        body.push_byte(0x58u8)
+        body.push_byte(n.to_u8())
+    }
+    body.push_byte(0u8)
+    root.push_bytes(mut body)
+    body.push_bytes(b"\x67version\x01")
+    let out = std.bytes.Bytes.new()
+    push_varint(mut out, body.len())
+    out.push_bytes(body)
+    out
+}
+
+/// What stands in front of a block in a CAR.
+pub fn push_car_prefix(mut out: std.bytes.Bytes, c: Cid, len: u64) {
+    push_varint(mut out, c.byte_len() + len)
+    c.push_bytes(mut out)
+}
+
+pub fn export_car(s: Store, root: Cid, sink: |[u8]| -> () fails E)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, E } {
+    sink(car_header(root))?
+    let seen = new_seen()?
+    let out = std.bytes.Bytes.new()
+    walk_dag(s, root, mut seen, { c, block =>
+        out.clear()
+        push_car_prefix(mut out, c, block.len)
+        out.push_bytes(block)
+        sink(out)?
+    })?
+}
+
+/// Bytes that arrive in pieces.
+priv struct Inflow { buf: std.bytes.Bytes, at: u64, passed: u64 }
+
+/// Makes sure `n` bytes are there, or says that the input ended.
+priv fn Inflow.want(mut f: Inflow, n: u64, fill: |mut std.bytes.Bytes| -> u64 fails E) -> bool fails E {
+    if f.buf.len() - f.at < n && f.at > 0 {
+        f.buf.consume(f.at)
+        f.passed += f.at
+        f.at = 0
+    }
+    while f.buf.len() - f.at < n { if fill(mut f.buf)? == 0 { return false } }
+    true
+}
+
+priv fn Inflow.varint(mut f: Inflow, fill: |mut std.bytes.Bytes| -> u64 fails E) -> Option<u64> fails { Corrupt, E } {
+    let n: u64 = 1
+    while f.want(n, fill)? {
+        if f.buf.view_of()[f.at + n - 1] < 128u8 { return .Some(read_varint(f.buf, mut f.at)?) }
+        n += 1
+        if n > 10 { fail Corrupt { what: "CAR length" } }
+    }
+    if f.buf.len() > f.at { fail Corrupt { what: "CAR, it ends in the middle" } }
+    .None
+}
+
+/// What came out of a CAR. `foreign` counts blocks with a hash function this repository cannot hold.
+pub struct Imported { roots: Vec<Cid>, blocks: u64, foreign: u64 }
+
+/// Stores every block of a CAR after checking it, and returns the roots it names. The write lock
+/// must be held.
+pub fn import_car(mut s: Store, fill: |mut std.bytes.Bytes| -> u64 fails E) -> Imported
+    needs { std.sys.Fs } fails { std.sys.IoError, RepoError, Corrupt, E } {
+    let f = Inflow { buf: std.bytes.Bytes.new(), at: 0, passed: 0 }
+    let end: u64 = std.u64.MAX
+    // Version 2 starts with a fixed eleven bytes and says where version 1 begins.
+    if f.want(51, fill)? && std.bytes.starts_with(f.buf, b"\x0a\xa1\x67version\x02") {
+        let from: u64 = std.bytes.load_u64_le(f.buf, 27)
+        let len: u64 = std.bytes.load_u64_le(f.buf, 35)
+        if from < 51 || from > 1_048_576 || len > std.u64.MAX / 2 { fail Corrupt { what: "CAR header" } }
+        if !f.want(from, fill)? { fail Corrupt { what: "CAR, it ends in the middle" } }
+        f.at = from
+        end = from + len
+    }
+    let .Some(head) = f.varint(fill)? else { fail Corrupt { what: "CAR, it is empty" } }
+    if head == 0 || head > 1_048_576 || !f.want(head, fill)? { fail Corrupt { what: "CAR header" } }
+    let header: [u8] = f.buf.view_of()[f.at..f.at + head]
+    if std.bytes.find(header, 0, header.len, b"\x67version\x01") == header.len { fail Corrupt { what: "CAR version" } }
+    let roots = cbor_links(header)?
+    f.at += head
+    let blocks: u64 = 0
+    let foreign: u64 = 0
+    let since: u64 = 0
+    while f.passed + f.at < end {
+        let .Some(len) = f.varint(fill)? else { break }
+        if len == 0 { continue }
+        if len > MAX_BLOCK + 256 { fail Corrupt { what: "CAR, a block is larger than 2 MiB" } }
+        if !f.want(len, fill)? { fail Corrupt { what: "CAR, it ends in the middle" } }
+        let sect: [u8] = f.buf.view_of()[f.at..f.at + len]
+        let p: u64 = 0
+        let c = read_cid(sect, mut p) catch { Corrupt { what } => {
+            if !what.starts_with("hash function") { fail Corrupt { what: what.clone() } }
+            foreign += 1
+            f.at += len
+            continue
+        } }
+        if c.digest() is .Some(d) {
+            if digest_of(sect[p..]) != d { fail Corrupt { what: "block, it does not match ${c.text()}" } }
+            let _ = s.put(d, sect[p..])?
+        }
+        f.at += len
+        blocks += 1
+        since += len
+        if since > 4_294_967_296 {
+            s.commit()?
+            since = 0
+        }
+    }
+    s.commit()?
+    Imported { roots: move roots, blocks, foreign }
+}

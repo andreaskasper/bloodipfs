@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deployment &middot; bloodipfs</title>
+<meta name="description" content="Running bloodipfs with Docker or systemd, behind a proxy, and open to the network.">
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Deployment &middot; bloodipfs">
+<meta property="og:description" content="Running bloodipfs with Docker or systemd, behind a proxy, and open to the network.">
+<meta property="og:url" content="https://andreaskasper.github.io/bloodipfs/deploy.html">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img src="logo.svg" alt=""> bloodipfs</a>
+    <div class="header-actions">
+      <button class="icon-btn nav-toggle" type="button" aria-expanded="false" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch theme">
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+    </div>
+    <nav class="nav">
+      <a href="index.html">Overview</a>
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html" aria-current="page">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodipfs">GitHub&nbsp;&rarr;</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap doc-layout">
+<aside class="toc">
+    <strong>On this page</strong>
+    <a href="#compose">Docker Compose</a>
+    <a href="#systemd">systemd</a>
+    <a href="#proxy">Behind a reverse proxy</a>
+    <a href="#peers">Open to other nodes</a>
+    <a href="#limits">Limits</a>
+    <a href="#updates">Updates and backups</a>
+  </aside>
+
+  <div class="doc-body">
+<section id="compose">
+<h1 style="font-size:clamp(1.9rem,4vw,2.6rem)">Deployment</h1>
+<p class="lede">Start closed, and open one door at a time.</p>
+<h2>Docker Compose</h2>
+<p>The gateway is on <code>127.0.0.1:8080</code>, the peer port is not published, and the API is off. Commands work inside the container:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">docker-compose.yml</span></div>
+<pre data-lang="yaml">services:
+  bloodipfs:
+    build: .
+    image: bloodipfs
+    ports:
+      # The gateway, for this machine only. Put a reverse proxy in front to show it to others.
+      - "127.0.0.1:8080:8080"
+      # Peers. Everybody who gets here and knows a CID can fetch it. Uncomment when you want that.
+      # - "4001:4001"
+    environment:
+      BIPFS_TRUSTLESS: 0
+      # BIPFS_PUBLIC_URL: https://ipfs.example.com
+      # BIPFS_PUBLIC_SWARM: /ip4/203.0.113.7/tcp/4001
+    volumes:
+      - data:/data
+    ulimits:
+      nofile: 65536
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+volumes:
+  data:</pre></div><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">docker compose exec -T bloodipfs bipfs add -q - &lt; file.iso
+docker compose exec bloodipfs bipfs stat</pre></div><p>For whole folders, mount them read-only and add them from there.</p>
+</section>
+<section id="systemd">
+<h2>systemd</h2>
+<div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">sudo install build/bloodipfs /usr/local/bin/
+sudo ln -s bloodipfs /usr/local/bin/bipfs
+sudo useradd --system --home-dir /var/lib/bloodipfs --shell /usr/sbin/nologin bloodipfs
+sudo cp deploy/bloodipfs.service /etc/systemd/system/
+sudo systemctl enable --now bloodipfs</pre></div><p>Settings go into <code>/etc/default/bloodipfs</code>. The <a href="https://github.com/andreaskasper/bloodipfs/blob/main/deploy/bloodipfs.service">unit file</a> gives the node its own folder and nothing else. Run commands as its user, so that the files keep their owner:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">sudo -u bloodipfs BLOODIPFS_PATH=/var/lib/bloodipfs bipfs add -q - &lt; file.iso</pre></div>
+</section>
+<section id="proxy">
+<h2>Behind a reverse proxy</h2>
+<p>For HTTPS, put Traefik, Caddy or nginx in front of port 8080. No special settings are needed. For a gateway that everybody may use:</p><ul><li>Set <code>BIPFS_TRUSTLESS=1</code>. Then it hands out verifiable blocks, and nobody can use your domain for a phishing page.</li><li>Block <code>/metrics</code> if the numbers should stay private.</li><li>Let the proxy limit the rate per client. The node has no limit of its own.</li></ul><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">Caddyfile</span></div>
+<pre data-lang="text">ipfs.example.com {
+    respond /metrics 403
+    reverse_proxy 127.0.0.1:8080
+}</pre></div>
+</section>
+<section id="peers">
+<h2>Open to other nodes</h2>
+<p>Peers need a TCP port that reaches the node directly. A web proxy does not help here.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">environment</span></div>
+<pre data-lang="text">BIPFS_SWARM=0.0.0.0:4001
+BIPFS_PUBLIC_SWARM=/ip4/203.0.113.7/tcp/4001</pre></div><p>In Docker, <code>BIPFS_SWARM</code> is set already, and only the port has to be published.</p>
+</section>
+<section id="limits">
+<h2>Limits</h2>
+<ul><li><strong>File descriptors:</strong> keep <code>BIPFS_MAX_CONNECTIONS</code> and <code>BIPFS_MAX_PEERS</code> together below <code>ulimit -n</code>.</li><li><strong>Memory:</strong> a few megabytes, plus 52 bytes per block for the index. A terabyte in blocks of 1 MiB needs about 55 MB.</li><li><strong>CPU:</strong> gateway and peers share one core. <code>add</code>, <code>get</code> and <code>verify</code> use all of them.</li></ul>
+</section>
+<section id="updates">
+<h2>Updates and backups</h2>
+<p>A restart loses nothing but open connections. The repository belongs on a local disk, as network filesystems are often careless with locks. The file <code>identity</code> is the private key of the node: include it in the backup, and never run two nodes with the same one.</p>
+</section>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div>&copy; <span data-year>2026</span> <a href="https://github.com/andreaskasper">Andreas Kasper</a> &middot; MIT licensed</div>
+    <nav class="foot-links">
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodipfs">GitHub</a>
+      <a href="https://github.com/andreaskasper/bloodipfs/issues">Issues</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>

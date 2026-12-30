@@ -1,0 +1,429 @@
+/// The part of Kubo's RPC API that makes sense here, so that the `ipfs` command and other programs
+/// can use this node. One request at a time, for this machine only: whoever reaches it can write.
+namespace bloodipfs
+
+priv const API_PATIENCE_NS: u64 = 30_000_000_000
+
+/// A client that is gone or sends nonsense.
+@derive(Eq, Show)
+pub struct BadCall { status: u16, what: str }
+
+priv struct Call {
+    fd: i32,
+    poll: std.sys.Poller,
+    rx: std.bytes.Bytes,
+    /// Bytes of the body, or of the current chunk, that are still to come.
+    left: u64,
+    chunked: bool,
+    ended: bool,
+}
+
+priv fn Call.wait(mut c: Call, flag: std.sys.InterestFlag) needs { std.sys.Poll } fails { BadCall } {
+    std.sys.Poll.modify(mut c.poll, c.fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(flag)) catch { _ => fail BadCall { status: 500, what: "poller" } }
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut c.poll, mut ready, .Some(API_PATIENCE_NS)) catch { _ => fail BadCall { status: 500, what: "poller" } }
+    if ready.len() == 0 { fail BadCall { status: 408, what: "timeout" } }
+}
+
+/// Reads more into `rx`; false at the end of the connection.
+priv fn Call.more(mut c: Call) -> bool needs { std.sys.Net, std.sys.Poll } fails { BadCall } {
+    loop {
+        let r: Result<u64, std.sys.IoError> = lend(c.fd) { fd => try std.sys.Net.recv_upto(fd, mut c.rx, 262_144) }
+        match r {
+            .Ok(n) => return n > 0,
+            .Err(e) => if !(e.kind is .WouldBlock) { fail BadCall { status: 400, what: "connection" } },
+        }
+        c.wait(.Readable)?
+    }
+}
+
+priv fn Call.send(mut c: Call, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { BadCall } {
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    let at: u64 = 0
+    while at < tx.len() {
+        let r: Result<u64, std.sys.IoError> = lend(c.fd) { fd => try std.sys.Net.send_from(fd, tx, at) }
+        match r {
+            .Ok(n) => { at += n },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail BadCall { status: 400, what: "connection" } }
+                c.wait(.Writable)?
+            },
+        }
+    }
+}
+
+priv fn Call.send_chunk(mut c: Call, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { BadCall } {
+    if data.len == 0 { return }
+    let out = std.bytes.Bytes.with_capacity(data.len + 24)
+    push_chunk(mut out, true, data)
+    c.send(out)?
+}
+
+/// Appends the next bytes of the request's body to `out`; 0 at its end.
+priv fn Call.body(mut c: Call, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll } fails { BadCall } {
+    loop {
+        if c.ended { return 0 }
+        if c.left == 0 {
+            if !c.chunked { c.ended = true; return 0 }
+            // The size line of the next chunk, after the line break of the last one.
+            if std.bytes.starts_with(c.rx, b"\r\n") { c.rx.consume(2) }
+            let end: u64 = std.bytes.find(c.rx, 0, c.rx.len(), b"\r\n")
+            if end < 1 || end == c.rx.len() {
+                if c.rx.len() > 100 || !c.more()? { fail BadCall { status: 400, what: "chunk" } }
+                continue
+            }
+            let n: u64 = 0
+            for b in c.rx.view_range(0, end) {
+                if b == ';' { break }
+                let .Some(d) = std.enc.hex_nibble(b) else { fail BadCall { status: 400, what: "chunk" } }
+                if n >> 56 > 0 { fail BadCall { status: 400, what: "chunk" } }
+                n = (n << 4) | d.to_u64()
+            }
+            c.rx.consume(end + 2)
+            if n == 0 { c.ended = true; return 0 }
+            c.left = n
+        }
+        if c.rx.len() == 0 { if !c.more()? { fail BadCall { status: 400, what: "the body ends early" } } }
+        let n: u64 = std.num.min<u64>(c.left, c.rx.len())
+        out.push_bytes(c.rx.view_range(0, n))
+        c.rx.consume(n)
+        c.left -= n
+        if n > 0 { return n }
+    }
+}
+
+/// Serves calls until the surrounding tasks are cancelled.
+pub fn serve_api(dir: str, listener: i32, id: Identity)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks, NodeSys } {
+    let poll = std.sys.Poll.open() catch { _ => return }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => return }
+    let ready: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000)) catch { _ => return }
+        let .Some(fd) = accept_one(listener) else { continue }
+        one_call(dir, fd, id)
+        close_raw(fd)
+    }
+}
+
+priv fn one_call(dir: str, fd: i32, id: Identity) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let own = std.sys.Poll.open() catch { _ => return }
+    let c = Call { fd, poll: move own, rx: std.bytes.Bytes.new(), left: 0, chunked: false, ended: false }
+    defer c.close()
+    std.sys.Poll.register(mut c.poll, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => return }
+    // Once the head is out, trouble can only break the connection off.
+    let begun: bool = false
+    let trouble: BadCall = try {
+        c.handle(dir, id, mut begun)?
+        return
+    } catch {
+        BadCall { status, what } => BadCall { status, what: what.clone() },
+        BadCid { text, why } => BadCall { status: 400, what: "$text: $why" },
+        BadPath { what } => BadCall { status: 500, what: what.clone() },
+        NotHere { cid } => BadCall { status: 500, what: "block was not found locally (offline): ipld: could not find $cid" },
+        Corrupt { what } => BadCall { status: 500, what: "damaged or unsupported: $what" },
+        RepoError { what } => BadCall { status: 500, what: what.clone() },
+        std.sys.IoError { path, kind } => BadCall { status: 500, what: "$path: $kind" },
+        std.os.Errno { code } => BadCall { status: 500, what: "system error $code" },
+    }
+    if begun { return }
+    let body: str = "{\"Message\":${json_text(trouble.what)},\"Code\":0,\"Type\":\"error\"}\n"
+    let _ = try c.send("HTTP/1.1 ${trouble.status} Error\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+}
+
+priv fn Call.close(mut c: Call) needs { std.sys.Poll } { std.sys.Poll.close(mut c.poll) ?? () }
+
+priv fn json_text(s: str) -> str { std.json.encode<str>(s) }
+
+/// The value of a header in a request head, or nothing.
+priv fn header_value(head: [u8], name: [u8]) -> Option<str> {
+    let at: u64 = std.num.min<u64>(std.bytes.find_byte(head, 0, head.len, '\n') + 1, head.len)
+    while at < head.len {
+        let end: u64 = std.bytes.find_byte(head, at, head.len, '\r')
+        let colon: u64 = std.bytes.find_byte(head, at, end, ':')
+        if same_word(head[at..colon], name) { return .Some(std.text.from_utf8_lossy(head[std.num.min<u64>(colon + 1, end)..end]).trim().clone()) }
+        at = end + 2
+    }
+    .None
+}
+
+priv fn number_or(text: Option<str>, fallback: u64) -> u64 {
+    if text is .Some(t) { if parse_decimal(t) is .Some(n) { return n } }
+    fallback
+}
+
+priv fn Call.reply(mut c: Call, kind: str, body: [u8]) needs { std.sys.Net, std.sys.Poll } fails { BadCall } {
+    c.send("HTTP/1.1 200 OK\r\nServer: bloodipfs/$VERSION\r\nContent-Type: $kind\r\nConnection: close\r\nContent-Length: ${body.len}\r\n\r\n")?
+    c.send(body)?
+}
+
+/// Starts an answer that comes in chunks.
+priv fn Call.stream(mut c: Call, kind: str, extra: str) needs { std.sys.Net, std.sys.Poll } fails { BadCall } {
+    c.send("HTTP/1.1 200 OK\r\nServer: bloodipfs/$VERSION\r\nContent-Type: $kind\r\n${extra}Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n")?
+}
+
+priv fn Call.handle(mut c: Call, dir: str, id: Identity, mut begun: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { BadCall, BadCid, BadPath, NotHere, Corrupt, RepoError, std.sys.IoError, std.os.Errno } {
+    let blank: u64 = 0
+    loop {
+        blank = std.bytes.find(c.rx, 0, c.rx.len(), b"\r\n\r\n")
+        if blank < c.rx.len() { break }
+        if c.rx.len() > MAX_HEAD || !c.more()? { fail BadCall { status: 400, what: "request" } }
+    }
+    let head: Vec<u8> = c.rx.view_range(0, blank + 2).to_vec()
+    c.rx.consume(blank + 4)
+    // A web page can make a browser send requests here, but not without saying where it is from.
+    if header_value(head, b"origin") is .Some(_) || header_value(head, b"referer") is .Some(_) { fail BadCall { status: 403, what: "no calls from web pages" } }
+    if !std.bytes.starts_with(head, b"POST ") { fail BadCall { status: 405, what: "use POST" } }
+    let stop: u64 = std.bytes.find_byte(head, 5, head.len(), ' ')
+    let ask: u64 = std.bytes.find_byte(head, 5, stop, '?')
+    let path: str = std.text.from_utf8_lossy(head.view_of()[5..ask])
+    let query: Vec<u8> = head.view_of()[std.num.min<u64>(ask + 1, stop)..stop].to_vec()
+    c.chunked = header_value(head, b"transfer-encoding").unwrap_or("") == "chunked"
+    if !c.chunked { c.left = number_or(header_value(head, b"content-length"), 0) }
+    if header_value(head, b"expect").unwrap_or("") == "100-continue" { c.send(b"HTTP/1.1 100 Continue\r\n\r\n")? }
+    let arg: str = query_value(query, b"arg").unwrap_or("")
+    let store = Store.open(dir)?
+    defer store.close()
+    let json: str = "application/json"
+    match path {
+        "/api/v0/version" => c.reply(json, "{\"Version\":\"$VERSION\",\"Commit\":\"\",\"Repo\":\"1\",\"System\":\"bloodipfs\",\"Golang\":\"\"}\n")?,
+        "/api/v0/id" => c.reply(json, "{\"ID\":\"${id.peer_id()}\",\"PublicKey\":\"${std.enc.base64_str(public_key_pb(id.public), .Standard)}\",\"Addresses\":[],\"AgentVersion\":\"bloodipfs/$VERSION\",\"Protocols\":[\"/ipfs/bitswap/1.2.0\",\"/ipfs/id/1.0.0\",\"/ipfs/ping/1.0.0\"]}\n")?,
+        "/api/v0/repo/stat" => c.reply(json, "{\"RepoSize\":${store.disk_size()},\"StorageMax\":0,\"NumObjects\":${store.count()},\"RepoPath\":${json_text(dir)},\"Version\":\"bloodipfs@1\"}\n")?,
+        "/api/v0/cat" => {
+            let t = target(store, arg)?
+            // Look first, as long as there is still a status to send.
+            if !(thing_of(t, store.need(t)?)? is .File { .. }) { fail BadPath { what: "this dag node is a directory" } }
+            let from: u64 = number_or(query_value(query, b"offset"), 0)
+            let len: u64 = number_or(query_value(query, b"length"), std.u64.MAX / 4)
+            begun = true
+            c.stream("text/plain", "X-Stream-Output: 1\r\n")?
+            copy_range(store, t, from, std.num.min<u64>(from, std.u64.MAX / 4) + std.num.min<u64>(len, std.u64.MAX / 4),
+                { b => if (try c.send_chunk(b)).is_err() { .Err(std.sys.io(.BrokenPipe, "client")) } else { .Ok(()) } })?
+            c.send(b"0\r\n\r\n")?
+        },
+        "/api/v0/block/get" => {
+            let b = store.need(target(store, arg)?)?
+            c.reply("application/vnd.ipld.raw", b)?
+        },
+        "/api/v0/block/stat" => {
+            let t = target(store, arg)?
+            c.reply(json, "{\"Key\":\"${t.text()}\",\"Size\":${store.need(t)?.len()}}\n")?
+        },
+        "/api/v0/ls" => {
+            let t = target(store, arg)?
+            let out: str = "{\"Objects\":[{\"Hash\":${json_text(arg)},\"Links\":["
+            let first: bool = true
+            for l in listing(store, t)? {
+                // 1 folder, 2 file, 4 symlink.
+                let size: u64 = l.size
+                let kind: u64 = if l.cid.codec == RAW { 2 } else {
+                    match thing_of(l.cid, store.need(l.cid)?)? {
+                        .Folder { .. } => { size = 0; 1 },
+                        .Symlink { target } => { size = target.len(); 4 },
+                        .File { size: n } => { size = n; 2 },
+                        .Other => 0,
+                    }
+                }
+                out.push("${if first { "" } else { "," }}{\"Name\":${json_text(std.text.from_utf8_lossy(l.name))},\"Hash\":\"${l.cid.text()}\",\"Size\":$size,\"Type\":$kind,\"Target\":\"\"}")
+                first = false
+            }
+            out.push("]}]}\n")
+            c.reply(json, out)?
+        },
+        "/api/v0/dag/export" => {
+            let t = target(store, arg)?
+            let seen = new_seen()?
+            mark(store, t, mut seen)?
+            begun = true
+            c.stream("application/vnd.ipld.car", "X-Stream-Output: 1\r\n")?
+            export_car(store, t, { b => c.send_chunk(b)? })?
+            c.send(b"0\r\n\r\n")?
+        },
+        "/api/v0/pin/ls" => {
+            let out: str = "{\"Keys\":{"
+            let first: bool = true
+            for p in store.pins()? {
+                out.push("${if first { "" } else { "," }}\"${p.cid.text()}\":{\"Type\":\"recursive\",\"Name\":${json_text(p.name)}}")
+                first = false
+            }
+            out.push("}}\n")
+            c.reply(json, out)?
+        },
+        "/api/v0/pin/add" | "/api/v0/pin/rm" => {
+            let t = target(store, arg)?
+            store.lock()?
+            if path == "/api/v0/pin/add" {
+                let seen = new_seen()?
+                mark(store, t, mut seen)?
+                store.pin(t, query_value(query, b"name").unwrap_or(""))?
+            } else if !store.unpin(t)? { fail RepoError { what: "not pinned or pinned indirectly" } }
+            store.unlock()?
+            c.reply(json, "{\"Pins\":[\"${t.text()}\"]}\n")?
+        },
+        "/api/v0/add" => c.add(mut store, head, query)?,
+        _ => fail BadCall { status: 404, what: "bloodipfs does not have $path" },
+    }
+}
+
+/// Reads the parts of a multipart body one after the other.
+priv struct Parts { mark: Vec<u8>, buf: std.bytes.Bytes, over: bool }
+
+/// Moves past the next boundary and returns the head of the part behind it.
+priv fn Call.next_part(mut c: Call, mut p: Parts) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll } fails { BadCall } {
+    // What the last reader left of its part.
+    let waste = std.bytes.Bytes.new()
+    while c.part_bytes(mut p, mut waste)? > 0 { waste.clear() }
+    loop {
+        let at: u64 = p.mark.len()
+        if p.buf.len() >= at + 4 {
+            if std.bytes.eq(p.buf.view_range(at, at + 2), b"--") { return .None }
+            let end: u64 = std.bytes.find(p.buf, at, p.buf.len(), b"\r\n\r\n")
+            if end < p.buf.len() {
+                let head: Vec<u8> = p.buf.view_range(at, end + 2).to_vec()
+                p.buf.consume(end + 4)
+                p.over = false
+                return .Some(move head)
+            }
+        }
+        if p.buf.len() > 65_536 || c.body(mut p.buf)? == 0 { fail BadCall { status: 400, what: "multipart body" } }
+    }
+}
+
+/// Appends bytes of the current part; 0 at its end, with the boundary next in the buffer.
+priv fn Call.part_bytes(mut c: Call, mut p: Parts, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll } fails { BadCall } {
+    while !p.over {
+        let end: u64 = std.bytes.find(p.buf, 0, p.buf.len(), p.mark)
+        if end < p.buf.len() {
+            p.over = true
+            out.push_bytes(p.buf.view_range(0, end))
+            p.buf.consume(end)
+            if end > 0 { return end }
+            break
+        }
+        // The boundary may have begun at the end of the buffer.
+        if p.buf.len() > p.mark.len() {
+            let n: u64 = p.buf.len() - p.mark.len()
+            out.push_bytes(p.buf.view_range(0, n))
+            p.buf.consume(n)
+            return n
+        }
+        if c.body(mut p.buf)? == 0 { fail BadCall { status: 400, what: "multipart body" } }
+    }
+    0
+}
+
+priv struct Upload { path: str, link: Link, is_folder: bool }
+
+priv fn Call.add(mut c: Call, mut store: Store, head: [u8], query: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { BadCall, RepoError, std.sys.IoError } {
+    let kind: str = header_value(head, b"content-type").unwrap_or("")
+    let at: u64 = std.bytes.find(kind, 0, kind.len(), b"boundary=")
+    if !kind.starts_with("multipart/") || at == kind.len() { fail BadCall { status: 400, what: "add needs a multipart body" } }
+    let quoted: str = std.text.from_utf8_lossy(std.bytes.of_str(kind).view_of()[at + 9..])
+    let mark_text: str = "\r\n--${quoted.split(";")[0].replace("\"", "").trim()}"
+    // The first boundary has no line break before it, so one is put there.
+    let p = Parts { mark: std.bytes.of_str(mark_text), buf: std.bytes.Bytes.new(), over: false }
+    p.buf.push_bytes(b"\r\n")
+    let only_hash: bool = query_value(query, b"only-hash") == .Some("true")
+    let opts = AddOptions { only_hash }
+    let wrap: bool = query_value(query, b"wrap-with-directory") == .Some("true")
+    let pin: bool = query_value(query, b"pin") != .Some("false") && !only_hash
+    let all: Vec<Upload> = []
+    let out: str = ""
+    while c.next_part(mut p)? is .Some(h) {
+        let line = b"x\r\n".to_vec()
+        line.push_bytes(h.view_of()[std.num.min<u64>(2, h.len())..])
+        let about: str = header_value(line, b"content-disposition").unwrap_or("")
+        let name: str = ""
+        let from: u64 = std.bytes.find(about, 0, about.len(), b"filename=\"")
+        if from < about.len() {
+            let raw = std.bytes.of_str(about)
+            let end: u64 = std.bytes.find_byte(raw, from + 10, raw.len(), '"')
+            // Kubo's client encodes names like a query.
+            std.enc.push_percent_decode_form_lossy(mut name, std.text.from_utf8_lossy(raw.view_of()[from + 10..end]))
+        }
+        while name.starts_with("/") { name = std.text.from_utf8_lossy(std.bytes.of_str(name).view_of()[1..]) }
+        let what: str = header_value(line, b"content-type").unwrap_or("application/octet-stream")
+        if what == "application/x-directory" {
+            all.push(Upload { path: name, link: Link { cid: Cid.of(RAW, digest_of(b"")), name: [], size: 0 }, is_folder: true })
+            continue
+        }
+        let link: Link = if what == "application/symlink" {
+            let to = std.bytes.Bytes.new()
+            while c.part_bytes(mut p, mut to)? > 0 { if to.len() > 65_536 { fail BadCall { status: 400, what: "symlink" } } }
+            let node = encode_node([], symlink_data(to))
+            if !only_hash {
+                store.lock()?
+                let _ = store.put(digest_of(node), node)?
+            }
+            Link { cid: Cid.of(DAG_PB, digest_of(node)), name: [], size: node.len() }
+        } else {
+            add_stream(mut store, opts, { mut b => match (try c.part_bytes(mut p, mut b)) {
+                .Ok(n) => .Ok(n),
+                .Err(_) => .Err(std.sys.io(.BrokenPipe, "client")),
+            } })?
+        }
+        if name.is_empty() { name = link.cid.text() }
+        out.push(added_line(name, link))
+        all.push(Upload { path: name, link: move link, is_folder: false })
+    }
+    if !only_hash { store.lock()? }
+    let roots = assemble(mut store, opts, all, wrap, mut out)?
+    if !only_hash {
+        store.commit()?
+        if pin { for r in roots { store.pin(r.cid, std.text.from_utf8_lossy(r.name))? } }
+        store.unlock()?
+    }
+    c.reply("application/json", out)?
+}
+
+priv fn added_line(name: str, l: Link) -> str { "{\"Name\":${json_text(name)},\"Hash\":\"${l.cid.text()}\",\"Size\":\"${l.size}\"}\n" }
+
+/// Puts folders over uploaded files, deepest first, and returns what is on top.
+priv fn assemble(mut store: Store, opts: AddOptions, all: Vec<Upload>, wrap: bool, mut out: str) -> Vec<Link> needs { std.sys.Fs } fails { std.sys.IoError, RepoError, BadCall } {
+    let folders: Map<str, Vec<Link>> = Map.new()
+    folders.insert("", [])
+    for u in all {
+        if u.path.is_empty() { continue }
+        for part in u.path.split("/") { if part.is_empty() || part == "." || part == ".." { fail BadCall { status: 400, what: "file name" } } }
+        let up: str = (try std.path.parent(u.path)).ok().unwrap_or("")
+        // Folders may arrive without a part of their own.
+        let here: str = if u.is_folder { u.path.clone() } else { if up == "." { "" } else { up } }
+        while !folders.contains(here) {
+            folders.insert(here.clone(), [])
+            let next: str = (try std.path.parent(here)).ok().unwrap_or("")
+            here = if next == "." { "" } else { next }
+        }
+    }
+    for u in all { if !u.is_folder {
+        let up: str = (try std.path.parent(u.path)).ok().unwrap_or("")
+        let l = u.link.copy_of()
+        l.name = name_of(u.path)
+        push_into(mut folders, if up == "." { "" } else { up }, move l)
+    } }
+    let names: Vec<str> = folders.keys()
+    names.sort_by { a, b => b.len().cmp(a.len()) }
+    for n in names {
+        if n.is_empty() { continue }
+        let entries = folders.get(n) catch { _ => [] }
+        let l = build_folder(mut store, opts, move entries)?
+        out.push(added_line(n, l))
+        let up: str = (try std.path.parent(n)).ok().unwrap_or("")
+        l.name = name_of(n)
+        push_into(mut folders, if up == "." { "" } else { up }, move l)
+    }
+    let top = folders.get("") catch { _ => [] }
+    if !wrap { return top }
+    let w = build_folder(mut store, opts, move top)?
+    out.push(added_line("", w))
+    [move w]
+}
+
+priv fn push_into(mut folders: Map<str, Vec<Link>>, name: str, move l: Link) {
+    let list: Vec<Link> = folders.remove(name).unwrap_or([])
+    list.push(move l)
+    folders.insert(name.clone(), move list)
+}

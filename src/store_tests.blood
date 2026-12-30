@@ -1,0 +1,80 @@
+namespace bloodipfs
+
+priv fn block(n: u64) -> Vec<u8> { std.bytes.of_str("block number $n") }
+
+priv fn holds(s: Store, n: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let data = block(n)
+    let got = s.load(Cid.of(RAW, digest_of(data)))?
+    if got is .Some(b) { std.bytes.eq(b, data) } else { false }
+}
+
+test "what is committed is there for the next one, the rest is not" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bipfs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("repo")?
+        init_repo(dir)?
+        let s = Store.open(dir)?
+        defer s.close()
+        let reader = Store.open(dir)?
+        defer reader.close()
+        s.lock()?
+        // Enough to move the tail into an index twice.
+        for i in 0u64..12_000 {
+            assert s.put(digest_of(block(i)), block(i))?
+            if i % 5_000 == 4_999 { s.commit()? }
+        }
+        assert !s.put(digest_of(block(7)), block(7))?
+        reader.refresh()?
+        assert reader.count() == 10_000
+        assert holds(reader, 9_999)? && !holds(reader, 10_000)?
+        s.unlock()?
+        assert s.count() == 10_000 && !holds(s, 11_000)?
+        s.lock()?
+        assert s.put(digest_of(block(20_000)), block(20_000))?
+        s.commit()?
+        s.unlock()?
+        reader.refresh()?
+        assert reader.count() == 10_001 && holds(reader, 20_000)? && holds(reader, 0)?
+        // Sweep every other block.
+        let gone = s.sweep({ d => d.raw[0] % 2u8 == 0u8 })?
+        assert gone.blocks > 4_000 && gone.bytes > 0
+        let left: u64 = 0
+        for i in 0u64..10_000 { if holds(s, i)? { left += 1 } }
+        assert left == s.count() || left + 1 == s.count()
+        // The reader still sees the old packs, and then the new ones.
+        assert holds(reader, 20_000)?
+        reader.refresh()?
+        assert reader.count() == s.count()
+        assert reader.has_retired()
+        reader.close_retired()
+        s.reindex()?
+        assert s.count() == reader.count()
+        let again = Store.open(dir)?
+        defer again.close()
+        assert again.count() == s.count()
+    }
+}
+
+test "damage is noticed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bipfs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("repo")?
+        init_repo(dir)?
+        let s = Store.open(dir)?
+        defer s.close()
+        s.lock()?
+        let _ = s.put(digest_of(block(1)), block(1))?
+        s.commit()?
+        s.unlock()?
+        let pack = std.sys.Fs.read("$dir/packs/1.pack")?
+        pack[pack.len() - 1] = 0u8
+        std.sys.Fs.write("$dir/packs/1.pack", pack)?
+        let again = Store.open(dir)?
+        defer again.close()
+        let bad: bool = false
+        let _ = again.load(Cid.of(RAW, digest_of(block(1)))) catch { RepoError { .. } => { bad = true; .None }, _ => .None }
+        assert bad
+    }
+}

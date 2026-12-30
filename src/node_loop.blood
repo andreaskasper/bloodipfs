@@ -1,0 +1,408 @@
+/// The node's event loop: one thread, one poller, the gateway and the peers.
+namespace bloodipfs
+
+priv const GATEWAY_TOKEN: u64 = 0xffff_ffff_ffff_fff0
+priv const SWARM_TOKEN: u64 = 0xffff_ffff_ffff_fff1
+/// Set in the token of a peer connection.
+priv const PEER_BIT: u64 = 1 << 62
+priv const ACCEPT_BATCH: u64 = 256
+priv const WAIT_MS: u64 = 500
+/// How long a connection may idle, dawdle over a request or leave its answer unread.
+priv const PATIENCE_MS: u64 = 30_000
+/// What one connection may send before the others have their turn.
+priv const TURN_BYTES: u64 = 4_194_304
+priv const REFRESH_MS: u64 = 250
+
+/// `std` has no accept that returns at once and is not tied to a task.
+shareable extern service NodeSys {
+    fn accept4(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+}
+/// SOCK_NONBLOCK | SOCK_CLOEXEC, the same on x86-64 and arm64.
+priv const ACCEPT_FLAGS: i32 = 0x80800
+
+priv struct Client {
+    fd: i32,
+    /// Counts up when the slot is reused, so a late event cannot reach the next connection.
+    gen: u32,
+    open: bool,
+    /// Close once everything is out.
+    closing: bool,
+    until_ms: u64,
+    /// Received and not yet answered.
+    rx: std.bytes.Bytes,
+    /// Ready to send, before `span`.
+    tx: std.bytes.Bytes,
+    /// Part of a pack that the kernel sends: descriptor, offset, bytes left.
+    span: Option<(i32, u64, u64)>,
+    /// Ends the chunk that the span belongs to.
+    chunk_end: bool,
+    body: Body,
+}
+
+priv struct PeerSlot { fd: i32, gen: u32, open: bool, writing: bool, until_ms: u64, peer: Peer }
+
+pub struct NodeOptions {
+    pub gateway: Option<std.sys.SocketAddr>,
+    pub swarm: Option<std.sys.SocketAddr>,
+    pub trustless: bool = false,
+    pub max_conns: u64 = 1_000,
+    pub max_peers: u64 = 256,
+}
+
+priv struct Loop {
+    poll: std.sys.Poller,
+    clients: Vec<Client>,
+    free: Vec<u64>,
+    max_conns: u64,
+    peers: Vec<PeerSlot>,
+    free_peers: Vec<u64>,
+    max_peers: u64,
+    scratch: std.bytes.Bytes,
+    g: Gateway,
+}
+
+@derive(Copy, Eq)
+priv enum Turn { Close, Read, Write }
+
+priv fn token_of(slot: u64, gen: u32) -> std.sys.Token { std.sys.Token { raw: (gen.to_u64() << 32) | slot } }
+
+/// Asks for a socket option and carries on without it: these only make things faster.
+priv fn hint(fd: i32, level: i32, name: i32, value: i32) needs { std.os.Libc } {
+    let _ = std.os.Libc.setsockopt(fd, level, name, std.os.SockOpt { value }, 4u32) catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// Serves until one of `signals` arrives.
+pub fn serve(mut store: Store, options: NodeOptions, move id: Identity, signals: std.sys.SignalWatcher, now_s: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys }
+    fails { std.sys.IoError, RepoError } {
+    let l = Loop {
+        poll: std.sys.Poll.open()?, clients: [], free: [], max_conns: options.max_conns, peers: [], free_peers: [],
+        max_peers: options.max_peers, scratch: std.bytes.Bytes.with_capacity(65_536),
+        g: Gateway {
+            options: GatewayOptions { trustless: options.trustless }, counters: Counters {}, started_s: now_s, now_s, peers: PeerCounters {}, refreshed_ms: 0, id: move id,
+        },
+    }
+    defer l.close_all()
+    let gateway: i32 = -1
+    if options.gateway is .Some(a) {
+        gateway = std.os.into_raw(move std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 4096 })?)
+        lend(gateway) { fd => std.sys.Net.set_nonblocking(fd, true)? }
+        std.sys.Poll.register(mut l.poll, gateway, std.sys.Token { raw: GATEWAY_TOKEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Stdio.eprintln("bloodipfs: gateway on http://${a.text()}/ipfs/")
+    }
+    defer if gateway >= 0 { close_raw(gateway) }
+    let swarm: i32 = -1
+    if options.swarm is .Some(a) {
+        swarm = std.os.into_raw(move std.sys.Net.listen(a, std.sys.ListenOptions { backlog: 1024 })?)
+        lend(swarm) { fd => std.sys.Net.set_nonblocking(fd, true)? }
+        std.sys.Poll.register(mut l.poll, swarm, std.sys.Token { raw: SWARM_TOKEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Stdio.eprintln("bloodipfs: peers on /${if a.is_v4() { "ip4" } else { "ip6" }}/${a.ip()}/tcp/${a.port()}/p2p/${l.g.id.peer_id()}")
+    }
+    defer if swarm >= 0 { close_raw(swarm) }
+    let ready: Vec<std.sys.PollEvent> = []
+    let checked_ms: u64 = 0
+    while true {
+        let _ = std.sys.Poll.wait(mut l.poll, mut ready, .Some(WAIT_MS * 1_000_000))?
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+        l.g.now_s = now_ms / 1000
+        if now_ms >= l.g.refreshed_ms + REFRESH_MS {
+            l.g.refreshed_ms = now_ms
+            store.refresh() catch {
+                RepoError { what } => std.sys.Stdio.eprintln("bloodipfs: $what"),
+                std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("bloodipfs: $path: $kind"),
+            }
+        }
+        for ev in ready {
+            if ev.token.raw == GATEWAY_TOKEN { l.accept(gateway, now_ms) }
+            else if ev.token.raw == SWARM_TOKEN { l.accept_peers(swarm, now_ms) }
+            else if ev.token.raw & PEER_BIT != 0 { l.on_peer(store, ev, now_ms) }
+            else { l.on_event(store, ev, now_ms) }
+        }
+        if now_ms >= checked_ms + WAIT_MS {
+            checked_ms = now_ms
+            if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+            l.drop_overdue(now_ms)
+            if store.has_retired() && l.clients.all({ c => !c.open || c.span is .None }) { store.close_retired() }
+        }
+    }
+}
+
+pub fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close(move std.os.from_raw(fd)) ?? () }
+
+/// Accepts one connection without waiting. `None` when there is none, or no room for one.
+pub fn accept_one(listener: i32) -> Option<i32> needs { std.sys.Clock, NodeSys } {
+    loop {
+        let addr = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+        let len = std.os.SockLen { len: 128u32 }
+        let fd: i32 = NodeSys.accept4(listener, mut addr, mut len, ACCEPT_FLAGS) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR || code == std.os.ECONNABORTED { continue }
+            // Out of descriptors, for example: the listener stays ready, so pause instead of spinning.
+            if code != std.os.EAGAIN { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+            return .None
+        } }
+        return .Some(fd)
+    }
+}
+
+priv fn Loop.accept(mut l: Loop, listener: i32, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, NodeSys } {
+    for _ in 0..ACCEPT_BATCH {
+        let .Some(fd) = accept_one(listener) else { return }
+        if l.g.counters.open >= l.max_conns {
+            l.g.counters.refused += 1
+            close_raw(fd)
+            continue
+        }
+        l.g.counters.accepted += 1
+        // TCP_NODELAY: heads and spans go out in separate calls.
+        hint(fd, 6i32, 1i32, 1i32)
+        let c = Client {
+            fd, gen: 0, open: true, closing: false, until_ms: now_ms + PATIENCE_MS, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+            span: .None, chunk_end: false, body: .Done,
+        }
+        let slot: u64 = l.clients.len()
+        if l.free.len() > 0 {
+            slot = l.free[l.free.len() - 1]
+            l.free.truncate(l.free.len() - 1)
+            c.gen = (l.clients[slot].gen + 1u32) & 0x3fff_ffffu32
+            l.clients[slot] = move c
+        } else { l.clients.push(move c) }
+        l.g.counters.open += 1
+        if (try std.sys.Poll.register(mut l.poll, fd, token_of(slot, l.clients[slot].gen), std.sys.Interest.of(.Readable))).is_err() { l.drop(slot) }
+    }
+}
+
+priv fn Loop.drop(mut l: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd: i32 = l.clients[slot].fd
+    std.sys.Poll.deregister(mut l.poll, fd) ?? ()
+    close_raw(fd)
+    l.clients[slot].open = false
+    l.clients[slot].rx = std.bytes.Bytes.new()
+    l.clients[slot].tx = std.bytes.Bytes.new()
+    l.clients[slot].span = .None
+    l.clients[slot].body = .Done
+    l.free.push(slot)
+    l.g.counters.open -= 1
+}
+
+priv fn Loop.on_event(mut l: Loop, store: Store, ev: std.sys.PollEvent, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } {
+    let slot: u64 = ev.token.raw & 0xffff_ffff
+    if slot >= l.clients.len() || !l.clients[slot].open || token_of(slot, l.clients[slot].gen).raw != ev.token.raw { return }
+    let was_writing: bool = l.clients[slot].is_busy()
+    let sent: u64 = l.g.counters.bytes_sent
+    let turn: Turn = if ev.error { .Close } else { l.clients[slot].turn(mut l.g, store, !was_writing) }
+    if turn is .Close {
+        l.drop(slot)
+        return
+    }
+    // Only progress earns more time, so trickling bytes does not hold a connection open.
+    if l.g.counters.bytes_sent != sent { l.clients[slot].until_ms = now_ms + PATIENCE_MS }
+    if (turn is .Write) != was_writing {
+        let interest = std.sys.Interest.of(if turn is .Write { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable })
+        if (try std.sys.Poll.modify(mut l.poll, l.clients[slot].fd, token_of(slot, l.clients[slot].gen), interest)).is_err() { l.drop(slot) }
+    }
+}
+
+priv fn Client.is_busy(c: Client) -> bool { c.tx.len() > 0 || c.span is .Some(_) || !(c.body is .Done) }
+
+/// Reads if there is nothing to send, answers what is complete, and sends what the socket takes.
+priv fn Client.turn(mut c: Client, mut g: Gateway, store: Store, may_read: bool) -> Turn needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+    if may_read {
+        let r: Result<u64, std.sys.IoError> = lend(c.fd) { fd => try std.sys.Net.recv_upto(fd, mut c.rx, 16_384) }
+        match r {
+            .Ok(n) => if n == 0 { return .Close },
+            .Err(e) => return if e.kind is .WouldBlock { .Read } else { .Close },
+        }
+    }
+    let budget: u64 = TURN_BYTES
+    loop {
+        // Send before anything new is made, so that memory stays bounded.
+        while c.tx.len() > 0 || c.span is .Some(_) {
+            if budget == 0 { return .Write }
+            let n: u64 = 0
+            if c.tx.len() > 0 {
+                let r: Result<u64, std.sys.IoError> = lend(c.fd) { fd => try std.sys.Net.send_from(fd, c.tx, 0) }
+                match r {
+                    .Ok(k) => { n = k },
+                    .Err(e) => return if e.kind is .WouldBlock { .Write } else { .Close },
+                }
+                c.tx.consume(n)
+            } else if c.span is .Some(s) {
+                let r: Result<u64, std.sys.IoError> = lend(c.fd) { fd => lend(s.0) { file => try std.sys.Net.sendfile(fd, file, s.1, std.num.min<u64>(s.2, 1_048_576)) } }
+                match r {
+                    .Ok(k) => { n = k },
+                    .Err(e) => return if e.kind is .WouldBlock { .Write } else { .Close },
+                }
+                // The pack is shorter than its index says.
+                if n == 0 { g.counters.aborted += 1; return .Close }
+                if n < s.2 { c.span = .Some((s.0, s.1 + n, s.2 - n)) } else {
+                    c.span = .None
+                    if c.chunk_end { c.tx.push_str("\r\n") }
+                }
+            }
+            g.counters.bytes_sent += n
+            budget = std.u64.saturating_sub(budget, n)
+        }
+        if !(c.body is .Done) {
+            let ok: bool = try { c.more(store)?; true } catch { _ => false }
+            // Too late for a status. Breaking off tells the client that something is missing.
+            if !ok { g.counters.aborted += 1; return .Close }
+            continue
+        }
+        if c.closing { return .Close }
+        match parse_request(c.rx, 0) {
+            .Partial => return .Read,
+            .Refused { status } => {
+                refuse(mut g, mut c.tx, status)
+                c.closing = true
+            },
+            .Done { req } => {
+                // The request's bytes move out, because the answer goes into the same connection.
+                let head = std.bytes.Bytes.with_capacity(req.end)
+                head.push_bytes(c.rx.view_range(0, req.end))
+                c.rx.consume(req.end)
+                c.body = respond(mut g, store, head, req, mut c.tx)
+                c.closing = !req.keep_alive || (c.body is .Car(_) && req.old)
+            },
+        }
+    }
+}
+
+/// Gets the next piece of the body, or finds that it is complete.
+priv fn Client.more(mut c: Client, store: Store) needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    c.chunk_end = false
+    let body: Body = std.mem.replace(mut c.body, .Done)
+    match move body {
+        .File(r0) => {
+            let r: FileReader = move r0
+            let .Some(p) = r.next(store)? else { return }
+            match p {
+                .Bytes(b) => c.tx.push_bytes(b),
+                .Block { digest, place, skip, take } => {
+                    if place.is_ref {
+                        // The original file may have changed, so look before sending.
+                        let whole = std.bytes.Bytes.with_capacity(place.len.to_u64())
+                        store.read_place(place, mut whole)?
+                        store.check(place, digest, whole)?
+                        c.tx.push_bytes(whole.view_range(skip, skip + take))
+                    } else { c.span = .Some((store.raw_fd(place), place.at + skip, take)) }
+                },
+            }
+            c.body = .File(move r)
+        },
+        .Car(w0) => {
+            let w: CarWriter = move w0
+            let chunked: bool = w.chunked
+            let .Some(s) = w.next(store, mut c.tx)? else { return }
+            if s.0 >= 0 {
+                c.span = .Some(s)
+                c.chunk_end = chunked
+            }
+            c.body = .Car(move w)
+        },
+        .Done => {},
+    }
+}
+
+/// How long a stranger has to finish the handshake, and how long a peer may be silent. Kubo pings
+/// twice a minute.
+priv const HANDSHAKE_MS: u64 = 10_000
+priv const SILENCE_MS: u64 = 120_000
+
+priv fn Loop.accept_peers(mut l: Loop, listener: i32, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, NodeSys } {
+    for _ in 0..ACCEPT_BATCH {
+        let .Some(fd) = accept_one(listener) else { return }
+        let made = try Peer.new(false)
+        let .Ok(peer) = made else { close_raw(fd); return }
+        if l.g.peers.open >= l.max_peers {
+            close_raw(fd)
+            continue
+        }
+        l.g.peers.accepted += 1
+        hint(fd, 6i32, 1i32, 1i32)
+        let slot: u64 = l.peers.len()
+        let p = PeerSlot { fd, gen: 0, open: true, writing: false, until_ms: now_ms + HANDSHAKE_MS, peer: move peer }
+        if l.free_peers.len() > 0 {
+            slot = l.free_peers[l.free_peers.len() - 1]
+            l.free_peers.truncate(l.free_peers.len() - 1)
+            p.gen = (l.peers[slot].gen + 1u32) & 0x3fff_ffffu32
+            l.peers[slot] = move p
+        } else { l.peers.push(move p) }
+        l.g.peers.open += 1
+        let token = std.sys.Token { raw: token_of(slot, l.peers[slot].gen).raw | PEER_BIT }
+        if (try std.sys.Poll.register(mut l.poll, fd, token, std.sys.Interest.of(.Readable))).is_err() { l.drop_peer(slot) }
+    }
+}
+
+priv fn Loop.drop_peer(mut l: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd: i32 = l.peers[slot].fd
+    std.sys.Poll.deregister(mut l.poll, fd) ?? ()
+    close_raw(fd)
+    l.peers[slot].open = false
+    l.peers[slot].peer.out = std.bytes.Bytes.new()
+    l.peers[slot].peer.reset()
+    l.free_peers.push(slot)
+    l.g.peers.open -= 1
+}
+
+priv fn Loop.on_peer(mut l: Loop, store: Store, ev: std.sys.PollEvent, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let slot: u64 = ev.token.raw & 0xffff_ffff
+    if slot >= l.peers.len() || !l.peers[slot].open { return }
+    let token = std.sys.Token { raw: token_of(slot, l.peers[slot].gen).raw | PEER_BIT }
+    if token.raw != ev.token.raw { return }
+    let fd: i32 = l.peers[slot].fd
+    if ev.error { return l.drop_peer(slot) }
+    // A peer that does not read its answers is not heard until it does.
+    if l.peers[slot].peer.out.len() < 4 * TURN_BYTES {
+        l.scratch.clear()
+        let r: Result<u64, std.sys.IoError> = lend(fd) { f => try std.sys.Net.recv_upto(f, mut l.scratch, 65_536) }
+        match r {
+            .Ok(n) => {
+                if n == 0 { return l.drop_peer(slot) }
+                let fed = try l.peers[slot].peer.feed(l.g.id, store, mut l.g.peers, l.scratch)
+                if fed is .Err(_) {
+                    l.g.peers.failed += 1
+                    return l.drop_peer(slot)
+                }
+                if l.peers[slot].peer.is_open() { l.peers[slot].until_ms = now_ms + SILENCE_MS }
+            },
+            .Err(e) => if !(e.kind is .WouldBlock) { return l.drop_peer(slot) },
+        }
+    }
+    let budget: u64 = TURN_BYTES
+    let full: bool = false
+    while !full && budget > 0 {
+        if (try l.peers[slot].peer.work(store, mut l.g.peers)).is_err() {
+            l.g.peers.failed += 1
+            return l.drop_peer(slot)
+        }
+        if l.peers[slot].peer.out.len() == 0 { break }
+        let r: Result<u64, std.sys.IoError> = lend(fd) { f => try std.sys.Net.send_from(f, l.peers[slot].peer.out, 0) }
+        match r {
+            .Ok(n) => {
+                l.peers[slot].peer.out.consume(n)
+                budget = std.u64.saturating_sub(budget, n)
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return l.drop_peer(slot) }
+                full = true
+            },
+        }
+    }
+    let writing: bool = l.peers[slot].peer.out.len() > 0
+    if writing != l.peers[slot].writing {
+        l.peers[slot].writing = writing
+        let interest = if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        if (try std.sys.Poll.modify(mut l.poll, fd, token, interest)).is_err() { l.drop_peer(slot) }
+    }
+}
+
+priv fn Loop.drop_overdue(mut l: Loop, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..l.peers.len() { if l.peers[slot].open && now_ms >= l.peers[slot].until_ms { l.drop_peer(slot) } }
+    for slot in 0..l.clients.len() { if l.clients[slot].open && now_ms >= l.clients[slot].until_ms { l.drop(slot) } }
+}
+
+priv fn Loop.close_all(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+    for c in l.clients { if c.open { close_raw(c.fd) } }
+    for p in l.peers { if p.open { close_raw(p.fd) } }
+    std.sys.Poll.close(mut l.poll) ?? ()
+}

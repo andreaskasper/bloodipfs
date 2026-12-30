@@ -1,0 +1,477 @@
+/// Walking what blocks point to: links, paths, folders and the bytes of a file.
+namespace bloodipfs
+
+/// A block that would be needed is not in the repository.
+@derive(Eq, Show)
+pub struct NotHere { cid: str }
+
+/// A path that leads nowhere, or to something of another kind.
+@derive(Eq, Show)
+pub struct BadPath { what: str }
+
+/// A set of blocks.
+pub fn new_seen() -> std.SecureMap<Digest, ()> needs { std.sys.Random } fails { std.os.Errno } {
+    std.SecureMap.with_key(std.crypto.SipKey.random()?)
+}
+
+pub fn Store.need(s: Store, c: Cid) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere } {
+    match move s.load(c)? { .Some(b) => b, .None => fail NotHere { cid: c.text() } }
+}
+
+/// The CIDs in a CBOR value: byte strings under tag 42 that start with a zero.
+pub fn cbor_links(b: [u8]) -> Vec<Cid> fails { Corrupt } {
+    let out: Vec<Cid> = []
+    let at: u64 = 0
+    let tagged: bool = false
+    // Values still to come. Only their number matters, not where they belong.
+    let open: u64 = 1
+    while open > 0 {
+        open -= 1
+        let (major, n) = cbor_head(b, mut at)?
+        let was_tagged: bool = tagged
+        tagged = false
+        match major {
+            2 | 3 => {
+                if n > b.len - at { fail Corrupt { what: "CBOR" } }
+                if was_tagged {
+                    if major != 2u8 || n < 2 || b[at] != 0u8 { fail Corrupt { what: "CBOR link" } }
+                    let p: u64 = at + 1
+                    out.push(read_cid(b[0..at + n], mut p)?)
+                }
+                at += n
+            },
+            // Every value takes at least a byte, which bounds these sums.
+            4 => { if n > b.len { fail Corrupt { what: "CBOR" } }; open += n },
+            5 => { if n > b.len { fail Corrupt { what: "CBOR" } }; open += n * 2 },
+            6 => { tagged = n == 42; open += 1 },
+            _ => {},
+        }
+        if was_tagged && major != 2u8 { fail Corrupt { what: "CBOR link" } }
+    }
+    out
+}
+
+/// The CIDs in a dag-json value: objects whose only key is "/", with a text behind it.
+priv fn json_links(v: std.json.Value, mut out: Vec<Cid>) fails { Corrupt } {
+    if v.is_array() {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { json_links(x, mut out)? } }
+        return
+    }
+    if !v.is_object() { return }
+    if v.len() == 1 && v.get_view("/") is .Some(link) {
+        if link.as_str() is .Some(t) { out.push(parse_cid(t) catch { BadCid { why, .. } => fail Corrupt { what: "link, $why" } }) }
+        // Otherwise it holds bytes.
+        return
+    }
+    if v is .Object { values, .. } { for i in 0..values.len() { json_links(values[i], mut out)? } }
+}
+
+/// Goes past one CBOR value without looking at it.
+priv fn cbor_skip(b: [u8], mut at: u64) fails { Corrupt } {
+    let open: u64 = 1
+    while open > 0 {
+        open -= 1
+        let (major, n) = cbor_head(b, mut at)?
+        match major {
+            2 | 3 => {
+                if n > b.len - at { fail Corrupt { what: "CBOR" } }
+                at += n
+            },
+            4 | 5 => {
+                if n > b.len { fail Corrupt { what: "CBOR" } }
+                open += if major == 4u8 { n } else { n * 2 }
+            },
+            6 => { open += 1 },
+            _ => {},
+        }
+    }
+}
+
+/// The type of a CBOR value and its number: a length, a count or the value itself.
+priv fn cbor_head(b: [u8], mut at: u64) -> (u8, u64) fails { Corrupt } {
+    if at >= b.len { fail Corrupt { what: "CBOR" } }
+    let major: u8 = b[at] >> 5
+    let small: u64 = (b[at] & 31u8).to_u64()
+    at += 1
+    if small < 24 { return (major, small) }
+    // dag-cbor has no indefinite lengths.
+    if small > 27 { fail Corrupt { what: "CBOR" } }
+    let width: u64 = 1 << (small - 24)
+    if width > b.len - at { fail Corrupt { what: "CBOR" } }
+    let n: u64 = 0
+    for i in 0..width { n = (n << 8) | b[at + i].to_u64() }
+    at += width
+    (major, n)
+}
+
+/// Follows a path through the maps and lists of a dag-cbor block up to its first link. Returns the
+/// link and where the path goes on behind it.
+priv fn cbor_step(b: [u8], path: [u8], from: u64) -> Option<(Cid, u64)> fails { Corrupt } {
+    let at: u64 = 0
+    let p: u64 = from
+    loop {
+        let (major, n) = cbor_head(b, mut at)?
+        if major == 6u8 && n == 42 {
+            let (kind, len) = cbor_head(b, mut at)?
+            if kind != 2u8 || len < 2 || len > b.len - at || b[at] != 0u8 { fail Corrupt { what: "CBOR link" } }
+            let q: u64 = at + 1
+            return .Some((read_cid(b[0..at + len], mut q)?, p))
+        }
+        while p < path.len && path[p] == '/' { p += 1 }
+        if p == path.len || (major != 4u8 && major != 5u8) || n > b.len { return .None }
+        let end: u64 = std.bytes.find_byte(path, p, path.len, '/')
+        let found: bool = false
+        for i in 0..n {
+            if major == 5u8 {
+                let (kind, len) = cbor_head(b, mut at)?
+                if kind != 3u8 || len > b.len - at { fail Corrupt { what: "CBOR map" } }
+                found = std.bytes.eq(b[at..at + len], path[p..end])
+                at += len
+            } else { found = parse_decimal(path[p..end]) == .Some(i) }
+            if found { break }
+            cbor_skip(b, mut at)?
+        }
+        if !found { return .None }
+        p = end
+    }
+}
+
+/// The same for dag-json.
+priv fn json_step(b: [u8], path: [u8], from: u64) -> Option<(Cid, u64)> fails { Corrupt } {
+    let v = std.json.Value.parse_bytes(b) catch { _ => fail Corrupt { what: "JSON" } }
+    let p: u64 = from
+    loop {
+        if v.len() == 1 && v.get_view("/") is .Some(link) {
+            let .Some(t) = link.as_str() else { return .None }
+            return .Some((parse_cid(t) catch { BadCid { why, .. } => fail Corrupt { what: "link, $why" } }, p))
+        }
+        while p < path.len && path[p] == '/' { p += 1 }
+        if p == path.len { return .None }
+        let end: u64 = std.bytes.find_byte(path, p, path.len, '/')
+        let next: Option<std.json.Value> = if v.is_array() {
+            if parse_decimal(path[p..end]) is .Some(i) { (try v.at(i)).ok() } else { .None }
+        } else { (try v.get(std.text.from_utf8_lossy(path[p..end]))).ok() }
+        let .Some(n) = next else { return .None }
+        v = n.clone()
+        p = end
+    }
+}
+
+/// What a block links to.
+pub fn links_of(c: Cid, block: [u8]) -> Vec<Cid> fails { Corrupt } {
+    match c.codec {
+        // Raw bytes, IPNS keys, plain CBOR and plain JSON: nothing that counts as a link.
+        0x55 | 0x72 | 0x51 | 0x0200 => [],
+        0x70 => {
+            let out: Vec<Cid> = []
+            for l in decode_node(block)?.links { out.push(l.cid.copy_of()) }
+            out
+        },
+        0x71 => cbor_links(block)?,
+        0x0129 => {
+            let out: Vec<Cid> = []
+            json_links(std.json.Value.parse_bytes(block) catch { _ => fail Corrupt { what: "JSON" } }, mut out)?
+            out
+        },
+        _ => fail Corrupt { what: "codec 0x${std.enc.hex_str([(c.codec >> 8 & 255).to_u8(), (c.codec & 255).to_u8()])}, which bloodipfs cannot follow" },
+    }
+}
+
+/// Visits every block under `root` once, parents first, in the order a CAR should have. `visit` gets
+/// checked bytes.
+pub fn walk_dag(s: Store, root: Cid, mut seen: std.SecureMap<Digest, ()>, visit: |Cid, [u8]| -> () fails E)
+    needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt, E } {
+    let todo: Vec<Cid> = [root.copy_of()]
+    while (try todo.pop()).ok() is .Some(c) {
+        if c.digest() is .Some(d) {
+            if seen.contains(d) { continue }
+            seen.insert(d, ())
+        }
+        let block = s.need(c)?
+        if !(c.hash is .Inline(_)) { visit(c, block)? }
+        let next = links_of(c, block)?
+        next.reverse()
+        for n in move next { todo.push(move n) }
+    }
+}
+
+/// Marks every block under `root` without reading the leaves.
+pub fn mark(s: Store, root: Cid, mut seen: std.SecureMap<Digest, ()>) needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    let todo: Vec<Cid> = [root.copy_of()]
+    while (try todo.pop()).ok() is .Some(c) {
+        if c.digest() is .Some(d) {
+            if seen.contains(d) { continue }
+            if s.find(d) is .None { fail NotHere { cid: c.text() } }
+            seen.insert(d, ())
+            if c.codec == RAW { continue }
+        }
+        for n in links_of(c, s.need(c)?)? { todo.push(n.copy_of()) }
+    }
+}
+
+/// What a CID turns out to be.
+pub enum Thing {
+    Folder { node: Node, fanout: u64 },
+    File { size: u64 },
+    Symlink { target: Vec<u8> },
+    /// A block that is not UnixFS.
+    Other,
+}
+
+pub fn thing_of(c: Cid, block: [u8]) -> Thing fails { Corrupt } {
+    if c.codec == RAW { return .File { size: block.len } }
+    if c.codec != DAG_PB { return .Other }
+    let node = decode_node(block)?
+    let u = decode_unixfs(node.data) catch { Corrupt { .. } => return .Other }
+    match u.kind {
+        .File => .File { size: u.size },
+        .Symlink => .Symlink { target: u.data.clone() },
+        .Folder => .Folder { node: move node, fanout: 0 },
+        .Shard => .Folder { node: move node, fanout: u.fanout },
+    }
+}
+
+/// Calls `f` with each entry of a folder, sharded or not.
+pub fn each_entry(s: Store, node: Node, fanout: u64, depth: u64, f: |[u8], Link| -> () fails E)
+    needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt, E } {
+    // Iterative, because a closure cannot recurse into itself.
+    if fanout == 0 {
+        for l in node.links { f(l.name, l)? }
+        return
+    }
+    let skip: u64 = shard_prefix_len(fanout)
+    let todo: Vec<(Cid, u64)> = []
+    for l in node.links {
+        if l.name.len() < skip { fail Corrupt { what: "shard entry" } }
+        if l.name.len() > skip { f(l.name.view_of()[skip..], l)? } else { todo.push((l.cid.copy_of(), depth + 1)) }
+    }
+    while (try todo.pop()).ok() is .Some(t) {
+        if t.1 > 16 { fail Corrupt { what: "shard depth" } }
+        let .Folder { node: sub, fanout: fan } = thing_of(t.0, s.need(t.0)?)? else { fail Corrupt { what: "shard" } }
+        if fan != fanout { fail Corrupt { what: "shard" } }
+        for l in sub.links {
+            if l.name.len() < skip { fail Corrupt { what: "shard entry" } }
+            if l.name.len() > skip { f(l.name.view_of()[skip..], l)? } else { todo.push((l.cid.copy_of(), t.1 + 1)) }
+        }
+    }
+}
+
+/// Finds one name in a folder. The shards it had to open are added to `opened`.
+pub fn entry_of(s: Store, move node: Node, fanout: u64, name: [u8], mut opened: Vec<Cid>) -> Option<Cid> needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    if fanout == 0 {
+        for l in node.links { if std.bytes.eq(l.name, name) { return .Some(l.cid.copy_of()) } }
+        return .None
+    }
+    let h: u64 = murmur3(name)
+    let width: u64 = shard_prefix_len(fanout)
+    let depth: u64 = 0
+    let here: Node = move node
+    loop {
+        let .Some(slot) = shard_slot(h, depth, fanout) else { return .None }
+        let prefix: Vec<u8> = []
+        for i in 0..width { prefix.push(std.enc.hex_digit_upper((slot >> ((width - 1 - i) * 4)) & 15)) }
+        let down: Option<Cid> = .None
+        for l in here.links {
+            if !std.bytes.starts_with(l.name, prefix) { continue }
+            if l.name.len() == width { down = .Some(l.cid.copy_of()) }
+            else if std.bytes.eq(l.name.view_of()[width..], name) { return .Some(l.cid.copy_of()) }
+        }
+        let .Some(c) = down else { return .None }
+        opened.push(c.copy_of())
+        let .Folder { node: sub, fanout: fan } = thing_of(c, s.need(c)?)? else { fail Corrupt { what: "shard" } }
+        if fan != fanout { fail Corrupt { what: "shard" } }
+        here = Node { links: sub.links.map({ l => l.copy_of() }), data: [] }
+        depth += 1
+    }
+}
+
+/// Goes from the folder `here` to one of its entries.
+pub fn step(s: Store, here: Cid, name: [u8], mut opened: Vec<Cid>) -> Cid needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadPath } {
+    let shown: str = std.text.from_utf8_lossy(name)
+    let block = s.need(here)?
+    if here.codec == DAG_PB {
+        let (found, data) = find_link(block, name)?
+        // Sharded folders and everything else go the long way.
+        if std.bytes.eq(data, b"\x08\x01") {
+            match found { .Some(c) => return c.copy_of(), .None => fail BadPath { what: "no \"$shown\" in ${here.text()}" } }
+        }
+    }
+    match move thing_of(here, block)? {
+        .Folder { node, fanout } => {
+            let found = entry_of(s, Node { links: node.links.map({ l => l.copy_of() }), data: [] }, fanout, name, mut opened)?
+            match found { .Some(c) => c.copy_of(), .None => fail BadPath { what: "no \"$shown\" in ${here.text()}" } }
+        },
+        _ => fail BadPath { what: "${here.text()} is not a folder, so there is no \"$shown\" in it" },
+    }
+}
+
+/// Follows `path` (names between slashes) from `root` through folders, dag-cbor and dag-json. Returns the CID of
+/// every step, the target last, and all blocks that prove it, the shards of large folders included.
+pub fn trail(s: Store, root: Cid, path: [u8]) -> (Vec<Cid>, Vec<Cid>) needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadPath } {
+    let steps: Vec<Cid> = [root.copy_of()]
+    let proof: Vec<Cid> = [root.copy_of()]
+    let at: u64 = 0
+    while at < path.len {
+        if path[at] == '/' { at += 1; continue }
+        let here = steps[steps.len() - 1].copy_of()
+        let end: u64 = std.bytes.find_byte(path, at, path.len, '/')
+        let next: Cid = if here.codec == DAG_CBOR || here.codec == DAG_JSON {
+            let block = s.need(here)?
+            let found = if here.codec == DAG_CBOR { cbor_step(block, path, at)? } else { json_step(block, path, at)? }
+            match move found {
+                .Some(f) => {
+                    end = f.1
+                    f.0.copy_of()
+                },
+                .None => fail BadPath { what: "no link at \"${std.text.from_utf8_lossy(path[at..])}\" in ${here.text()}" },
+            }
+        } else { step(s, here, path[at..end], mut proof)? }
+        at = end
+        proof.push(next.copy_of())
+        steps.push(move next)
+    }
+    (move steps, move proof)
+}
+
+pub fn resolve(s: Store, root: Cid, path: [u8]) -> Cid needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadPath } {
+    let (steps, _) = trail(s, root, path)?
+    steps[steps.len() - 1].copy_of()
+}
+
+/// Splits `/ipfs/<cid>/a/b`, `ipfs://<cid>/a/b` or `<cid>/a/b` into the CID and the path behind it.
+pub fn split_target(t: str) -> (Cid, Vec<u8>) fails { BadCid } {
+    let b: [u8] = t
+    let from: u64 = if t.starts_with("/ipfs/") { 6 } else if t.starts_with("ipfs://") { 7 } else { 0 }
+    let end: u64 = std.bytes.find_byte(b, from, b.len, '/')
+    (parse_cid(std.text.from_utf8_lossy(b[from..end]))?, b[end..].to_vec())
+}
+
+/// A stretch of a file: bytes at hand, or part of a stored block.
+pub enum Piece {
+    Bytes(std.bytes.Bytes),
+    Block { digest: Digest, place: Place, skip: u64, take: u64 },
+}
+
+/// Reads a range of a file piece by piece, without holding more than one node per level.
+pub struct FileReader {
+    /// What is left, next piece last: a node and the offset of its first byte in the file.
+    priv todo: Vec<(Cid, u64, Option<u64>)>,
+    priv from: u64,
+    priv to: u64,
+}
+
+pub fn FileReader.new(c: Cid, from: u64, to: u64) -> FileReader { FileReader { todo: [(c.copy_of(), 0, .None)], from, to } }
+
+pub fn FileReader.next(mut r: FileReader, s: Store) -> Option<Piece> needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    while (try r.todo.pop()).ok() is .Some(t) {
+        let start: u64 = t.1
+        if t.0.codec == RAW && t.0.digest() is .Some(d) {
+            let .Some(p) = s.find(d) else { fail NotHere { cid: t.0.text() } }
+            let len: u64 = p.len.to_u64()
+            if t.2 is .Some(want) { if want != len { fail Corrupt { what: "chunk size" } } }
+            let a: u64 = std.num.max<u64>(r.from, start)
+            let z: u64 = std.num.min<u64>(r.to, start + len)
+            if a >= z { continue }
+            return .Some(.Block { digest: d, place: p, skip: a - start, take: z - a })
+        }
+        let block = s.need(t.0)?
+        if t.0.codec == RAW {
+            if cut(block, start, r.from, r.to) is .Some(b) { return .Some(.Bytes(b.clone())) }
+            continue
+        }
+        if t.0.codec != DAG_PB { fail Corrupt { what: "file, as ${t.0.text()} is something else" } }
+        let node = decode_node(block)?
+        let u = decode_unixfs(node.data)?
+        if !(u.kind is .File) { fail Corrupt { what: "file, as ${t.0.text()} is something else" } }
+        if u.blocks.len() != node.links.len() { fail Corrupt { what: "file node" } }
+        let sum: u64 = u.data.len()
+        for b in u.blocks {
+            if b > std.u64.MAX / 2 - sum { fail Corrupt { what: "file size" } }
+            sum += b
+        }
+        if sum != u.size || start > std.u64.MAX / 2 { fail Corrupt { what: "file size" } }
+        if t.2 is .Some(want) { if want != sum { fail Corrupt { what: "chunk size" } } }
+        let end: u64 = start + sum
+        let i: u64 = node.links.len()
+        while i > 0 {
+            i -= 1
+            end -= u.blocks[i]
+            if u.blocks[i] > 0 && end < r.to && end + u.blocks[i] > r.from { r.todo.push((node.links[i].cid.copy_of(), end, .Some(u.blocks[i]))) }
+        }
+        if cut(u.data, start, r.from, r.to) is .Some(b) { return .Some(.Bytes(b.clone())) }
+    }
+    .None
+}
+
+/// The part of `data`, which starts at `start` in the file, that lies between `from` and `to`.
+priv fn cut(data: [u8], start: u64, from: u64, to: u64) -> Option<std.bytes.Bytes> {
+    let a: u64 = std.num.max<u64>(from, start)
+    let z: u64 = std.num.min<u64>(to, start + data.len)
+    if a >= z { return .None }
+    let out = std.bytes.Bytes.with_capacity(z - a)
+    out.push_bytes(data[a - start..z - start])
+    .Some(move out)
+}
+
+/// One piece of a file on its way out.
+priv struct Ahead { buf: std.bytes.Bytes, digest: Digest, place: Option<Place>, skip: u64, take: u64, trouble: str }
+
+/// Sends a file's bytes from `from` to `to` to `sink`. Blocks are read ahead and checked against their
+/// hash on all cores.
+pub fn copy_range(s: Store, c: Cid, from: u64, to: u64, sink: |[u8]| -> Result<(), std.sys.IoError>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    let r = FileReader.new(c, from, to)
+    let ahead: Vec<Ahead> = []
+    let most: u64 = std.num.clamp<u64>(std.tasks.Tasks.width() * 2, 2, 64)
+    let more: bool = true
+    while more {
+        let n: u64 = 0
+        while n < most {
+            let .Some(p) = r.next(s)? else {
+                more = false
+                break
+            }
+            if n == ahead.len() { ahead.push(Ahead { buf: std.bytes.Bytes.new(), digest: Digest { raw: [0u8; 32] }, place: .None, skip: 0, take: 0, trouble: "" }) }
+            ahead[n].buf.clear()
+            match p {
+                .Bytes(b) => {
+                    ahead[n].place = .None
+                    ahead[n].skip = 0
+                    ahead[n].take = b.len()
+                    ahead[n].buf.push_bytes(b)
+                },
+                .Block { digest, place, skip, take } => {
+                    ahead[n].digest = digest
+                    ahead[n].place = .Some(place)
+                    ahead[n].skip = skip
+                    ahead[n].take = take
+                },
+            }
+            n += 1
+        }
+        // One small file is not worth waking anybody.
+        if n == 1 { fetch_ahead(s, mut ahead[0]) }
+        else if n > 1 { std.tasks.par_for_chunks_mut(mut ahead.slice_mut(0, n), 1) { _, mut one => fetch_ahead(s, mut one[0]) } }
+        for i in 0..n {
+            if !ahead[i].trouble.is_empty() { fail RepoError { what: ahead[i].trouble.clone() } }
+            if sink(ahead[i].buf.view_range(ahead[i].skip, ahead[i].skip + ahead[i].take)) is .Err(e) { fail e.clone() }
+        }
+    }
+}
+
+priv fn fetch_ahead(s: Store, mut a: Ahead) needs { std.sys.Fs } {
+    let .Some(p) = a.place else { return }
+    a.trouble = try {
+        s.read_place(p, mut a.buf)?
+        s.check(p, a.digest, a.buf)?
+        ""
+    } catch {
+        RepoError { what } => what.clone(),
+        std.sys.IoError { path, kind } => "$path: $kind",
+    }
+}
+
+pub fn copy_file(s: Store, c: Cid, sink: |[u8]| -> Result<(), std.sys.IoError>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    copy_range(s, c, 0, std.u64.MAX / 2, sink)?
+}

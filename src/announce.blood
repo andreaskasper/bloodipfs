@@ -1,0 +1,211 @@
+/// Telling the network what this node has: a chain of signed advertisements that indexers such as
+/// cid.contact read over plain HTTP (IPNI). Clients find a CID there and get it from the gateway.
+namespace bloodipfs
+
+/// Multihashes per entry block.
+priv const ENTRIES: u64 = 16_384
+/// "transport-ipfs-gateway-http", with no further data.
+priv const GATEWAY_METADATA: [u8; 3] = b"\xa0\x12\x00"
+
+priv fn json_link(c: Cid) -> str { "{\"/\":\"${c.text()}\"}" }
+
+priv fn json_bytes(b: [u8]) -> str { "{\"/\":{\"bytes\":\"${std.enc.base64_str(b, .StandardNoPad)}\"}}" }
+
+/// A signed libp2p envelope, which is how an advertisement carries its signature.
+priv fn seal_envelope(id: Identity, domain: str, codec: str, payload: [u8]) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.new()
+    for part in [std.bytes.of_str(domain), std.bytes.of_str(codec), payload.to_vec()] {
+        push_varint(mut text, part.len())
+        text.push_bytes(part)
+    }
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, 0x0au8, public_key_pb(id.public))
+    push_field(mut out, 0x12u8, codec)
+    push_field(mut out, 0x1au8, payload)
+    push_field(mut out, 0x2au8, id.sign(text))
+    out
+}
+
+/// A multiaddress for the host and port of a URL.
+pub fn url_multiaddr(url: str) -> Option<str> {
+    let secure: bool = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") { return .None }
+    let b: [u8] = url
+    let from: u64 = if secure { 8 } else { 7 }
+    // A path in front of /ipfs/ has no place in a multiaddress.
+    if std.bytes.find_byte(b, from, b.len, '/') != b.len || from >= b.len { return .None }
+    let colon: u64 = std.bytes.find_byte(b, from, b.len, ':')
+    let host: str = std.text.from_utf8_lossy(b[from..colon])
+    let port: str = if colon < b.len { std.text.from_utf8_lossy(b[colon + 1..]) } else if secure { "443" } else { "80" }
+    let kind: str = if (try std.sys.Ipv4Addr.parse(host)).is_ok() { "ip4" } else { "dns" }
+    let out: str = "/$kind/$host/tcp/$port/${if secure { "https" } else { "http" }}"
+    if encode_multiaddr(out) is .None { return .None }
+    .Some(out)
+}
+
+priv fn put_entry_file(dir: str, body: str) -> Cid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = Cid.of(DAG_JSON, digest_of(body))
+    let path: str = "$dir/ipni/${c.text()}"
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.write_durable(path, body, .Stable)? }
+    c
+}
+
+/// The newest advertisement, if there is one.
+priv fn head_of(dir: str) -> Option<Cid> needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let path: str = "$dir/ipni/head"
+    if !std.sys.Fs.exists(path)? { return .None }
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => "", _ => ? }
+    .Some(parse_cid(text.trim()) catch { BadCid { .. } => fail RepoError { what: "$path is damaged" } })
+}
+
+/// Writes an advertisement for everything under `root`, or one that takes it back.
+priv fn advertise(store: Store, id: Identity, root: Cid, addr: str, remove: bool) -> Cid
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt } {
+    let dir: str = store.dir.clone()
+    // The CID that stands for "no entries": SHA-256 of nothing, cut to 16 bytes.
+    let entries = std.bytes.Bytes.new()
+    entries.push_bytes(b"\x01\x55\x12\x10")
+    entries.push_bytes(digest_of(b"").raw[0..16])
+    if !remove {
+        let seen = new_seen()?
+        mark(store, root, mut seen)?
+        let all: [Digest] = seen.keys_view()
+        let next: Option<Cid> = .None
+        let at: u64 = 0
+        while at < all.len || next is .None {
+            let end: u64 = std.num.min<u64>(at + ENTRIES, all.len)
+            let body: str = "{\"Entries\":["
+            for i in at..end {
+                let mh = std.bytes.Bytes.new()
+                mh.push_bytes(b"\x12\x20")
+                mh.push_bytes(all[i].raw)
+                if i > at { body.push(",") }
+                body.push(json_bytes(mh))
+            }
+            body.push("]")
+            if next is .Some(n) { body.push(",\"Next\":${json_link(n)}") }
+            body.push("}")
+            next = .Some(put_entry_file(dir, body)?)
+            at = end
+            if all.len == 0 { break }
+        }
+        if next is .Some(n) { entries = n.to_bytes() }
+    }
+    let before = head_of(dir)?
+    let peer: str = id.peer_id()
+    let signed = std.bytes.Bytes.new()
+    if before is .Some(b) { b.push_bytes(mut signed) }
+    signed.push_bytes(entries)
+    signed.push_str(peer)
+    signed.push_str(addr)
+    signed.push_bytes(GATEWAY_METADATA)
+    signed.push_byte(if remove { 1u8 } else { 0u8 })
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(b"\x12\x20")
+    payload.push_bytes(std.crypto.sha256(signed))
+    let seal = seal_envelope(id, "indexer", "/indexer/ingest/adSignature", payload)
+    let entries_text: str = "b${std.text.ascii_lower_str(std.enc.base32_str(entries, .StandardNoPad))}"
+    let ad: str = "{\"Addresses\":[${std.json.encode<str>(addr)}],\"ContextID\":${json_bytes(root.to_bytes())},\"Entries\":{\"/\":\"$entries_text\"},\"IsRm\":$remove,\"Metadata\":${json_bytes(GATEWAY_METADATA)}"
+    if before is .Some(b) { ad.push(",\"PreviousID\":${json_link(b)}") }
+    ad.push(",\"Provider\":\"$peer\",\"Signature\":${json_bytes(seal)}}")
+    let c = put_entry_file(dir, ad)?
+    std.sys.Fs.write_durable("$dir/ipni/head", "${c.text()}\n", .Stable)?
+    c
+}
+
+/// What an indexer gets when it asks for the newest advertisement.
+pub fn signed_head(dir: str, id: Identity) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let .Some(c) = head_of(dir)? else { return .None }
+    let topic: str = "/indexer/ingest/mainnet"
+    let text = c.to_bytes()
+    text.push_str(topic)
+    .Some("{\"head\":${json_link(c)},\"pubkey\":${json_bytes(public_key_pb(id.public))},\"sig\":${json_bytes(id.sign(text))},\"topic\":\"$topic\"}")
+}
+
+/// An advertisement or entry block by the name an indexer asks for.
+pub fn ipni_block(dir: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    // Only well-formed CIDs become part of a path, and in the form this node wrote them.
+    let c = parse_cid(name) catch { _ => return .None }
+    (try std.sys.Fs.read("$dir/ipni/${c.text()}")).ok()
+}
+
+/// The message that makes an indexer come and look.
+priv fn announcement(id: Identity, head: Cid, addr: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x83\xd8\x2a\x58")
+    out.push_byte((head.byte_len() + 1).to_u8())
+    out.push_byte(0u8)
+    head.push_bytes(mut out)
+    out.push_byte(0x81u8)
+    let a = std.bytes.Bytes.new()
+    let raw: Vec<u8> = encode_multiaddr(addr).unwrap_or([])
+    a.push_bytes(raw)
+    push_varint(mut a, 421)
+    let who = peer_id_of(public_key_pb(id.public))
+    push_varint(mut a, who.len())
+    a.push_bytes(who)
+    out.push_byte(0x58u8)
+    out.push_byte(a.len().to_u8())
+    out.push_bytes(a)
+    out.push_byte(0x40u8)
+    out
+}
+
+/// Advertises pins (or `args`) and calls the indexers.
+pub fn cmd_announce(mut store: Store, args: [str], id: Identity, url: str, indexers: [str])
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, http.Client }
+    fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let a = parse_args(args, ["--remove"])?
+    let .Some(addr) = url_multiaddr(url) else {
+        fail Usage { what: "announce needs BIPFS_PUBLIC_URL, the address under which others reach this gateway, like https://ipfs.example.com" }
+    }
+    if addr.len() > 150 { fail Usage { what: "BIPFS_PUBLIC_URL is too long" } }
+    let remove: bool = a.has("--remove")
+    let roots: Vec<Cid> = []
+    for t in a.rest { roots.push(if remove { parse_cid(t)? } else { target(store, t)? }) }
+    if a.rest.len() == 0 {
+        if remove { fail Usage { what: "announce --remove needs a CID" } }
+        for p in store.pins()? { roots.push(p.cid.copy_of()) }
+    }
+    std.sys.Fs.make_dir_all("${store.dir}/ipni")?
+    // The lock keeps two announcements from continuing the same chain twice.
+    store.lock()?
+    // What is announced at the moment, one line per root.
+    let list: str = "${store.dir}/ipni/announced"
+    let current: Vec<str> = []
+    if std.sys.Fs.exists(list)? {
+        for l in (std.sys.Fs.read_text(list) catch { std.Malformed { .. } => "", _ => ? }).lines() { if !l.is_empty() { current.push(l.clone()) } }
+    }
+    let done: u64 = 0
+    for r in roots {
+        // An address that changed has to be told again.
+        let line: str = "${r.text()} $addr"
+        let known: bool = current.any({ c => c.starts_with(r.text()) })
+        if (remove && !known) || (!remove && current.contains(line)) { continue }
+        let _ = advertise(store, id, r, addr, remove)?
+        current.retain({ c => !c.starts_with(r.text()) })
+        if !remove { current.push(line) }
+        let text: str = ""
+        for c in current { text.push("$c\n") }
+        std.sys.Fs.write_durable(list, text, .Stable)?
+        std.sys.Stdio.write_out("${if remove { "withdrew" } else { "advertised" }} ${r.text()}\n")?
+        done += 1
+    }
+    let head = head_of(store.dir)?
+    store.unlock()?
+    let .Some(h) = head else {
+        std.sys.Stdio.eprintln("bloodipfs: nothing to announce")
+        return
+    }
+    if done == 0 { std.sys.Stdio.eprintln("bloodipfs: nothing new, telling the indexers again") }
+    for i in indexers {
+        let req = http.ClientRequest.put("$i/announce").with_timeout(http.ClientTimeout { total_ms: 20_000 }).with_bytes_body(announcement(id, h, addr).into_vec())
+        let typed = req.with_header("Content-Type", "application/octet-stream") catch { _ => fail Usage { what: "BIPFS_INDEXERS" } }
+        let r = try http.Client.execute(typed)
+        match r {
+            .Ok(resp) => if resp.status == 200u16 || resp.status == 204u16 { std.sys.Stdio.write_out("announced to $i\n")? }
+                else { fail RepoError { what: "$i answers with status ${resp.status}: ${std.text.from_utf8_lossy(resp.body.view_of()[0..std.num.min<u64>(200, resp.body.len())])}" } },
+            .Err(_) => fail RepoError { what: "$i cannot be reached" },
+        }
+    }
+}

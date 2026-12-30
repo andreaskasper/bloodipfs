@@ -1,0 +1,391 @@
+/// The commands.
+namespace bloodipfs
+
+/// A command line that makes no sense.
+@derive(Eq, Show)
+pub struct Usage { what: str }
+
+pub const HELP: str = """
+bloodipfs, an IPFS node in Blood. Every command also works as `bipfs`.
+
+Files
+  add [-r] [-w] [-H] [-q] [-n] [--nocopy] [--no-pin] PATH...   add files or folders ("-" reads stdin)
+      -r recursive   -w wrap in a folder   -H include hidden files   -q print CIDs only
+      -n only compute the CID   --nocopy leave the data where it is   --no-pin
+  cat CID[/PATH]                       write a file to stdout
+  get CID[/PATH] [-o TARGET]           write a file or folder to disk
+  ls CID[/PATH]                        list a folder
+  diff CID CID                         what changed between two folders
+
+Network
+  serve                                run the gateway, the API and the peer-to-peer node
+  fetch CID [--peer ADDRESS]           bring a CID here from the network and pin it
+  announce [--remove] [CID...]         tell the network that this node has its pins, or these CIDs
+  id                                   show this node's identity
+
+Repository
+  init                                 create the repository
+  pin add|rm CID... | pin ls           keep, release or list roots
+  gc                                   delete everything no pin needs
+  verify [--reindex]                   read every block again and check its hash
+  stat                                 blocks, bytes and pins
+  car export CID [-o FILE]             write a CID with everything below it as a CAR
+  car import FILE... [--no-pin]        read CAR files ("-" reads stdin)
+  block CID                            write one raw block to stdout
+
+The repository is in $$BLOODIPFS_PATH, or in ~/.bloodipfs. `serve` is configured by environment
+variables: https://andreaskasper.github.io/bloodipfs/docs.html
+"""
+
+/// Options and the rest of a command line.
+pub struct Args { flags: Vec<str>, output: Option<str>, rest: Vec<str> }
+
+/// Splits arguments. `known` lists the flags a command takes; `-o` always takes a value if known.
+pub fn parse_args(args: [str], known: [str]) -> Args fails { Usage } {
+    let out = Args { flags: [], output: .None, rest: [] }
+    let plain: bool = false
+    let i: u64 = 0
+    while i < args.len {
+        let a: str = args[i].clone()
+        i += 1
+        if plain || a == "-" || !a.starts_with("-") { out.rest.push(a); continue }
+        if a == "--" { plain = true; continue }
+        // `-rq` is `-r -q`.
+        let parts: Vec<str> = []
+        if a.starts_with("--") || a.len() == 2 { parts.push(a) } else { for k in 1..a.len() { parts.push("-${a[k..k + 1]}") } }
+        for p in parts {
+            if !known.any({ k => k == p }) { fail Usage { what: "unknown option $p" } }
+            if p == "-o" {
+                if i >= args.len { fail Usage { what: "-o needs a value" } }
+                out.output = .Some(args[i].clone())
+                i += 1
+            } else { out.flags.push(p.clone()) }
+        }
+    }
+    out
+}
+
+pub fn Args.has(a: Args, f: str) -> bool { a.flags.contains(f) }
+
+pub fn human(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let units: [str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"]
+    let unit: u64 = 0
+    let tenths: u64 = n / 1024 * 10 + (n % 1024) * 10 / 1024
+    while tenths >= 10_240 && unit < 4 {
+        tenths = tenths / 1024
+        unit += 1
+    }
+    "${tenths / 10}.${tenths % 10} ${units[unit]}"
+}
+
+priv fn show(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(s) ?? () }
+
+priv fn warn(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodipfs: $s") }
+
+priv fn add_stdin(mut store: Store, opts: AddOptions) -> Link needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, RepoError } {
+    add_stream(mut store, opts, { mut b => try std.sys.Stdio.read_in(mut b) })?
+}
+
+pub fn cmd_add(mut store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, RepoError, Usage } {
+    let a = parse_args(args, ["-r", "-w", "-H", "-q", "-n", "--nocopy", "--no-pin"])?
+    if a.rest.len() == 0 { fail Usage { what: "add needs a path" } }
+    let quiet: bool = a.has("-q")
+    let opts = AddOptions { nocopy: a.has("--nocopy"), hidden: a.has("-H"), only_hash: a.has("-n") }
+    for p in a.rest {
+        if p != "-" && !a.has("-r") && std.sys.Fs.stat(p)?.kind is .Dir { fail Usage { what: "$p is a folder, use -r" } }
+    }
+    if !opts.only_hash && !a.rest.contains("-") { store.lock()? }
+    let live: bool = !quiet && std.sys.Stdio.is_tty(2i32)
+    let shown_ns: u64 = 0
+    let roots: Vec<Link> = []
+    for p in a.rest {
+        let root: Link = if p == "-" {
+            add_stdin(mut store, opts)?
+        } else {
+            if !opts.only_hash { store.lock()? }
+            add_path(mut store, p, opts,
+                { it => if quiet { .Ok(()) } else { try std.sys.Stdio.write_out("added ${it.cid.text()} ${it.path}\n") } },
+                { done, total => if live && std.sys.Clock.now() > shown_ns + 200_000_000 {
+                    shown_ns = std.sys.Clock.now()
+                    show("\r\x1b[K${human(done)} of ${human(total)}")
+                    if done >= total { show("\r\x1b[K") }
+                } },
+                { w => std.sys.Stdio.eprintln("bloodipfs: $w") })?
+        }
+        if live { show("\r\x1b[K") }
+        if p == "-" {
+            root.name = std.bytes.of_str(root.cid.text())
+            if !quiet { std.sys.Stdio.write_out("added ${root.cid.text()}\n")? }
+        }
+        if quiet && !a.has("-w") { std.sys.Stdio.write_out("${root.cid.text()}\n")? }
+        roots.push(move root)
+    }
+    if a.has("-w") {
+        for i in 1..roots.len() {
+            for j in 0..i { if roots[i].name == roots[j].name { fail Usage { what: "two paths have the same name, which one folder cannot hold" } } }
+        }
+        let top = build_folder(mut store, opts, move roots)?
+        std.sys.Stdio.write_out(if quiet { "${top.cid.text()}\n" } else { "added ${top.cid.text()}\n" })?
+        roots = [move top]
+    }
+    if opts.only_hash { return }
+    store.commit()?
+    if !a.has("--no-pin") { for r in roots { store.pin(r.cid, std.text.from_utf8_lossy(r.name))? } }
+    store.unlock()?
+}
+
+/// The CID a target means, after following its path.
+pub fn target(store: Store, t: str) -> Cid needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadCid, BadPath } {
+    let (c, path) = split_target(t)?
+    resolve(store, c, path)?
+}
+
+priv fn write_file(store: Store, c: Cid, path: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    copy_file(store, c, { b => try std.sys.Fs.write_all(fd, b) })?
+}
+
+/// Whether a name from a folder may become a name on disk.
+priv fn is_safe_name(n: [u8]) -> bool {
+    n.len > 0 && !std.bytes.eq(n, b".") && !std.bytes.eq(n, b"..") && !n.any({ b => b == '/' || b == 0u8 }) && n.is_valid_utf8()
+}
+
+/// Writes a file or folder to `to`, which must not exist yet. Every folder and file is created anew,
+/// so a link in the data cannot lead a later entry out of it.
+pub fn restore(store: Store, c: Cid, to: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadPath } {
+    let todo: Vec<(Cid, str)> = [(c.copy_of(), to.clone())]
+    while (try todo.pop()).ok() is .Some(t) {
+        match thing_of(t.0, store.need(t.0)?)? {
+            .File { .. } => write_file(store, t.0, t.1)?,
+            .Symlink { target } => std.sys.Fs.symlink(std.text.from_utf8_lossy(target), t.1)?,
+            .Folder { node, fanout } => {
+                std.sys.Fs.create_dir(t.1)?
+                each_entry(store, node, fanout, 0, { name, l =>
+                    if !is_safe_name(name) { fail BadPath { what: "a name in ${t.0.text()} cannot be written to disk" } }
+                    todo.push((l.cid.copy_of(), "${t.1}/${std.text.from_utf8_lossy(name)}"))
+                })?
+            },
+            .Other => fail BadPath { what: "${t.0.text()} is neither a file nor a folder" },
+        }
+    }
+}
+
+pub fn cmd_get(store: Store, args: [str]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio }
+    fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let a = parse_args(args, ["-o"])?
+    if a.rest.len() != 1 { fail Usage { what: "get needs one CID" } }
+    let c = target(store, a.rest[0])?
+    let last: str = ""
+    for part in a.rest[0].split("/") { if !part.is_empty() { last = part.clone() } }
+    let to: str = if a.output is .Some(o) { o.clone() } else { last }
+    restore(store, c, to)?
+    warn("wrote $to")
+}
+
+pub fn cmd_cat(store: Store, args: [str]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio }
+    fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let a = parse_args(args, [])?
+    if a.rest.len() == 0 { fail Usage { what: "cat needs a CID" } }
+    for t in a.rest { copy_file(store, target(store, t)?, { b => try std.sys.Stdio.write_out(b) })? }
+}
+
+/// Entries of a folder by name.
+pub fn listing(store: Store, c: Cid) -> Vec<Link> needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadPath } {
+    let .Folder { node, fanout } = thing_of(c, store.need(c)?)? else { fail BadPath { what: "${c.text()} is not a folder" } }
+    let out: Vec<Link> = []
+    each_entry(store, node, fanout, 0, { name, l => out.push(Link { cid: l.cid.copy_of(), name: name.to_vec(), size: l.size }) })?
+    out.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    out
+}
+
+/// Makes a name safe to print: control characters could steer a terminal.
+priv fn printable(n: [u8]) -> str {
+    let out: str = ""
+    for ch in std.text.from_utf8_lossy(n).chars() {
+        let u: u32 = ch
+        if u < 32u32 || (u >= 127u32 && u < 160u32) { out.push("?") } else { std.text.push_char(mut out, ch) }
+    }
+    out
+}
+
+pub fn cmd_ls(store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let a = parse_args(args, [])?
+    if a.rest.len() != 1 { fail Usage { what: "ls needs one CID" } }
+    for l in listing(store, target(store, a.rest[0])?)? {
+        let about: str = if l.cid.codec == RAW { "${l.size}" } else {
+            match thing_of(l.cid, store.need(l.cid)?)? { .File { size } => "$size", .Folder { .. } => "folder", .Symlink { .. } => "link", .Other => "?" }
+        }
+        std.sys.Stdio.write_out("${l.cid.text()} $about ${printable(l.name)}\n")?
+    }
+}
+
+/// Compares two folders. Subtrees with the same CID are equal, so nobody has to look into them.
+pub fn cmd_diff(store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let a = parse_args(args, [])?
+    if a.rest.len() != 2 { fail Usage { what: "diff needs two CIDs" } }
+    let todo: Vec<(Cid, Cid, str)> = [(target(store, a.rest[0])?, target(store, a.rest[1])?, "")]
+    while (try todo.pop()).ok() is .Some(t) {
+        if t.0 == t.1 { continue }
+        if !is_folder(store, t.0)? || !is_folder(store, t.1)? {
+            std.sys.Stdio.write_out("~ ${if t.2.is_empty() { "/" } else { t.2 }}\n")?
+            continue
+        }
+        let old = listing(store, t.0)?
+        let new = listing(store, t.1)?
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < old.len() || j < new.len() {
+            let order: Ordering = if i >= old.len() { .Greater } else if j >= new.len() { .Less } else { std.bytes.cmp(old[i].name, new[j].name) }
+            match order {
+                .Less => {
+                    std.sys.Stdio.write_out("- ${t.2}/${printable(old[i].name)}\n")?
+                    i += 1
+                },
+                .Greater => {
+                    std.sys.Stdio.write_out("+ ${t.2}/${printable(new[j].name)}\n")?
+                    j += 1
+                },
+                .Equal => {
+                    if old[i].cid != new[j].cid { todo.push((old[i].cid.copy_of(), new[j].cid.copy_of(), "${t.2}/${printable(new[j].name)}")) }
+                    i += 1
+                    j += 1
+                },
+            }
+        }
+    }
+}
+
+priv fn is_folder(store: Store, c: Cid) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RepoError, NotHere, Corrupt } {
+    if c.codec == RAW { return false }
+    thing_of(c, store.need(c)?)? is .Folder { .. }
+}
+
+pub fn cmd_pin(mut store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let a = parse_args(args, [])?
+    let what: str = if a.rest.len() > 0 { a.rest[0].clone() } else { "" }
+    match what {
+        "ls" => for p in store.pins()? { std.sys.Stdio.write_out(if p.name.is_empty() { "${p.cid.text()}\n" } else { "${p.cid.text()} ${printable(std.bytes.of_str(p.name))}\n" })? },
+        "add" | "rm" if a.rest.len() > 1 => {
+            store.lock()?
+            for t in a.rest[1..] {
+                let c = target(store, t)?
+                if what == "add" {
+                    let seen = new_seen()?
+                    mark(store, c, mut seen)?
+                    store.pin(c, "")?
+                } else if !store.unpin(c)? { fail RepoError { what: "${c.text()} is not pinned" } }
+                std.sys.Stdio.write_out("${if what == "add" { "pinned" } else { "unpinned" }} ${c.text()}\n")?
+            }
+            store.unlock()?
+        },
+        _ => fail Usage { what: "pin add CID, pin rm CID or pin ls" },
+    }
+}
+
+pub fn cmd_car(mut store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
+    let a = parse_args(args, ["-o", "--no-pin"])?
+    let what: str = if a.rest.len() > 1 { a.rest[0].clone() } else { "" }
+    if what == "export" && a.rest.len() == 2 {
+        let c = target(store, a.rest[1])?
+        if a.output is .Some(o) {
+            let fd = std.sys.Fs.open(o, .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            export_car(store, c, { b => std.sys.Fs.write_all(fd, b)? })?
+        } else { export_car(store, c, { b => std.sys.Stdio.write_out(b)? })? }
+        return
+    }
+    if what != "import" { fail Usage { what: "car export CID [-o FILE] or car import FILE..." } }
+    store.lock()?
+    for f in a.rest[1..] {
+        let got = if f == "-" { import_car(mut store, { mut b => std.sys.Stdio.read_in(mut b)? })? } else {
+            let fd = std.sys.Fs.open(f, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            import_car(mut store, { mut b => std.sys.Fs.read_some(fd, mut b)? })?
+        }
+        warn("${got.blocks} blocks from $f${if got.foreign > 0 { ", ${got.foreign} skipped because their hash is not SHA-256" } else { "" }}")
+        for r in got.roots {
+            // A CAR may name a root whose blocks it does not carry.
+            let seen = new_seen()?
+            let whole: bool = try { mark(store, r, mut seen)?; true } catch { NotHere { .. } => false, Corrupt { .. } => false, _ => ? }
+            if whole && !a.has("--no-pin") { store.pin(r, "")? }
+            std.sys.Stdio.write_out("${r.text()}${if whole { "" } else { " (incomplete, not pinned)" }}\n")?
+        }
+    }
+    store.unlock()?
+}
+
+/// Whether everything was fine.
+pub fn cmd_verify(mut store: Store, args: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, RepoError, Usage } {
+    let a = parse_args(args, ["--reindex"])?
+    if a.has("--reindex") { store.reindex()? }
+    let all: Vec<(Digest, Place)> = []
+    store.each({ d, p => all.push((d, p)) })
+    // In the order they lie on disk.
+    all.sort_by { x, y => if x.1.pack != y.1.pack { x.1.pack.cmp(y.1.pack) } else { x.1.at.cmp(y.1.at) } }
+    let bad: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let bytes: u64 = 0
+    for x in all { bytes += x.1.len.to_u64() }
+    let _ = std.tasks.par_map_dynamic(all, 32) { x =>
+        let buf = std.bytes.Bytes.with_capacity(x.1.len.to_u64())
+        let trouble: str = try {
+            store.read_place(x.1, mut buf)?
+            store.check(x.1, x.0, buf)?
+            ""
+        } catch {
+            RepoError { what } => what.clone(),
+            std.sys.IoError { path, kind } => "block ${Cid.of(RAW, x.0).text()}: $path: $kind",
+        }
+        if !trouble.is_empty() { bad.with { mut b => b.push(trouble) } }
+        true
+    }
+    let found: Vec<str> = std.sync.Mutex.into_inner(move bad)
+    for b in found { std.sys.Stdio.write_out("$b\n")? }
+    std.sys.Stdio.write_out("${all.len()} blocks, ${human(bytes)}: ${if found.len() == 0 { "all good" } else { "${found.len()} bad" }}\n")?
+    found.len() == 0
+}
+
+pub fn cmd_stat(store: Store) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, RepoError } {
+    let bytes: u64 = 0
+    let refs: u64 = 0
+    store.each({ _, p =>
+        bytes += p.len.to_u64()
+        if p.is_ref { refs += 1 }
+    })
+    std.sys.Stdio.write_out("repository  ${store.dir}\nblocks      ${store.count()}\ncontent     ${human(bytes)}\non disk     ${human(store.disk_size())}\n")?
+    if refs > 0 { std.sys.Stdio.write_out("references  $refs blocks stay in their original files\n")? }
+    std.sys.Stdio.write_out("pins        ${store.pins()?.len()}\n")?
+}
+
+pub fn cmd_fetch(mut store: Store, args: [str], move from: Sources, id: Identity)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup }
+    fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, Usage } {
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] == "--peer" && i + 1 < args.len {
+            let .Some(p) = parse_peer(args[i + 1], "") else { fail Usage { what: "--peer needs an address like /ip4/1.2.3.4/tcp/4001/p2p/12D3..." } }
+            from.peers.push(PeerAddress { trusted: true, ..p.copy_of() })
+            i += 2
+        } else {
+            rest.push(args[i].clone())
+            i += 1
+        }
+    }
+    let a = parse_args(rest, [])?
+    if a.rest.len() == 0 { fail Usage { what: "fetch needs a CID" } }
+    let live: bool = std.sys.Stdio.is_tty(2i32)
+    for t in a.rest {
+        let (c, path) = split_target(t)?
+        if path.len() > 1 { fail Usage { what: "fetch takes a whole CID, without a path" } }
+        fetch_dag(mut store, id, c, "", from, { blocks, bytes => if live { show("\r\x1b[K$blocks blocks, ${human(bytes)}") } })?
+        if live { show("\r\x1b[K") }
+        std.sys.Stdio.write_out("fetched ${c.text()}\n")?
+    }
+}

@@ -1,0 +1,272 @@
+/// The two layers of a file or folder in IPFS: dag-pb nodes with links, and UnixFS in their data.
+namespace bloodipfs
+
+pub struct Link { cid: Cid, name: Vec<u8>, size: u64 }
+
+pub struct Node { links: Vec<Link>, data: Vec<u8> }
+
+pub fn Link.copy_of(l: Link) -> Link { Link { cid: l.cid.copy_of(), name: l.name.clone(), size: l.size } }
+
+pub fn push_field(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    push_varint(mut out, body.len)
+    out.push_bytes(body)
+}
+
+priv fn link_body_len(l: Link) -> u64 {
+    let c: u64 = l.cid.byte_len()
+    1 + varint_len(c) + c + 1 + varint_len(l.name.len()) + l.name.len() + 1 + varint_len(l.size)
+}
+
+/// How many bytes `l` adds to a node.
+pub fn Link.wire_len(l: Link) -> u64 {
+    let body: u64 = link_body_len(l)
+    1 + varint_len(body) + body
+}
+
+/// Links come before data, as dag-pb demands for a stable hash.
+pub fn encode_node(links: [Link], data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(links.len * 56 + data.len + 8)
+    for l in links {
+        out.push_byte(0x12u8)
+        push_varint(mut out, link_body_len(l))
+        out.push_byte(0x0au8)
+        push_varint(mut out, l.cid.byte_len())
+        l.cid.push_bytes(mut out)
+        push_field(mut out, 0x12u8, l.name)
+        out.push_byte(0x18u8)
+        push_varint(mut out, l.size)
+    }
+    push_field(mut out, 0x0au8, data)
+    out
+}
+
+/// One protobuf field: its number, a varint value, or the span of its bytes.
+@derive(Copy)
+pub struct Field { num: u64, value: u64, from: u64, to: u64, is_bytes: bool }
+
+pub fn next_field(b: [u8], mut at: u64) -> Field fails { Corrupt } {
+    let tag = read_varint(b, mut at)?
+    let num: u64 = tag >> 3
+    match tag & 7 {
+        0 => {
+            let value = read_varint(b, mut at)?
+            Field { num, value, from: at, to: at, is_bytes: false }
+        },
+        2 => {
+            let len = read_varint(b, mut at)?
+            if len > b.len - at { fail Corrupt { what: "protobuf length" } }
+            let from: u64 = at
+            at += len
+            Field { num, value: 0, from, to: at, is_bytes: true }
+        },
+        _ => fail Corrupt { what: "protobuf field" },
+    }
+}
+
+pub fn decode_node(b: [u8]) -> Node fails { Corrupt } {
+    let node = Node { links: [], data: [] }
+    let at: u64 = 0
+    while at < b.len {
+        let f = next_field(b, mut at)?
+        if f.num == 1 && f.is_bytes { node.data = b[f.from..f.to].to_vec() }
+        else if f.num == 2 && f.is_bytes { node.links.push(decode_link(b[f.from..f.to])?) }
+        else { fail Corrupt { what: "dag-pb node" } }
+    }
+    node
+}
+
+priv fn decode_link(b: [u8]) -> Link fails { Corrupt } {
+    let cid: Option<Cid> = .None
+    let name: Vec<u8> = []
+    let size: u64 = 0
+    let at: u64 = 0
+    while at < b.len {
+        let f = next_field(b, mut at)?
+        if f.num == 1 && f.is_bytes {
+            let p: u64 = 0
+            cid = .Some(read_cid(b[f.from..f.to], mut p)?)
+            if p != f.to - f.from { fail Corrupt { what: "link CID" } }
+        } else if f.num == 2 && f.is_bytes { name = b[f.from..f.to].to_vec() }
+        else if f.num == 3 && !f.is_bytes { size = f.value }
+    }
+    match move cid {
+        .Some(c) => Link { cid: move c, name: move name, size },
+        .None => fail Corrupt { what: "link without a CID" },
+    }
+}
+
+/// Finds the link called `name` without building the node, which for a folder of thousands of
+/// entries is most of the work. Also returns the node's data. A link's name comes after its CID in
+/// every encoder's output, but any order works.
+pub fn find_link(b: [u8], name: [u8]) -> (Option<Cid>, [u8]) from { b } fails { Corrupt } {
+    let found: Option<Cid> = .None
+    let data: [u8] = b[0..0]
+    let at: u64 = 0
+    while at < b.len {
+        let f = next_field(b, mut at)?
+        if !f.is_bytes || f.num == 0 || f.num > 2 { fail Corrupt { what: "dag-pb node" } }
+        if f.num == 1 {
+            data = b[f.from..f.to]
+            continue
+        }
+        if found is .Some(_) { continue }
+        let link: [u8] = b[f.from..f.to]
+        let i: u64 = 0
+        while i < link.len {
+            let g = next_field(link, mut i)?
+            if g.num == 2 && g.is_bytes && g.to - g.from == name.len && std.bytes.eq(link[g.from..g.to], name) { found = .Some(decode_link(link)?.cid.copy_of()) }
+        }
+    }
+    (move found, data)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Folder, File, Symlink, Shard }
+
+/// A decoded UnixFS node.
+pub struct Unixfs {
+    kind: Kind,
+    /// File bytes that sit in the node itself, a symlink's target, or a shard's bitfield.
+    data: Vec<u8>,
+    size: u64,
+    /// How many bytes of the file each link covers.
+    blocks: Vec<u64>,
+    fanout: u64,
+}
+
+pub fn decode_unixfs(b: [u8]) -> Unixfs fails { Corrupt } {
+    let kind: Option<Kind> = .None
+    let u = Unixfs { kind: .File, data: [], size: 0, blocks: [], fanout: 0 }
+    let has_size: bool = false
+    let hash: u64 = 0
+    let at: u64 = 0
+    while at < b.len {
+        let f = next_field(b, mut at)?
+        match f.num {
+            1 => { kind = match f.value {
+                // 0 is the old raw type, which reads like a file.
+                0 | 2 => .Some(.File), 1 => .Some(.Folder), 4 => .Some(.Symlink), 5 => .Some(.Shard),
+                _ => fail Corrupt { what: "UnixFS type" },
+            } },
+            2 => { u.data = b[f.from..f.to].to_vec() },
+            3 => { u.size = f.value; has_size = true },
+            4 => {
+                // Packed or one by one: both are out there.
+                if f.is_bytes {
+                    let p: u64 = f.from
+                    while p < f.to { u.blocks.push(read_varint(b[0..f.to], mut p)?) }
+                } else { u.blocks.push(f.value) }
+            },
+            5 => { hash = f.value },
+            6 => { u.fanout = f.value },
+            _ => {},
+        }
+    }
+    let .Some(k) = kind else { fail Corrupt { what: "UnixFS node" } }
+    u.kind = k
+    if !has_size { u.size = u.data.len() }
+    if k is .Shard && (hash != MURMUR3 || u.fanout < 8 || u.fanout > 1024 || (u.fanout & (u.fanout - 1)) != 0) {
+        fail Corrupt { what: "shard parameters" }
+    }
+    u
+}
+
+pub const MURMUR3: u64 = 0x22
+
+pub fn folder_data() -> Vec<u8> { b"\x08\x01".to_vec() }
+
+/// The data of an inner node of a file.
+pub fn file_data(size: u64, blocks: [u64]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16 + blocks.len * 5)
+    out.push_bytes(b"\x08\x02\x18")
+    push_varint(mut out, size)
+    for b in blocks {
+        out.push_byte(0x20u8)
+        push_varint(mut out, b)
+    }
+    out
+}
+
+pub fn symlink_data(target: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x08\x04")
+    push_field(mut out, 0x12u8, target)
+    out
+}
+
+/// `bits` is big-endian with leading zero bytes cut, the way Kubo writes it.
+pub fn shard_data(bits: [u8], fanout: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x08\x05")
+    push_field(mut out, 0x12u8, bits)
+    out.push_byte(0x28u8)
+    push_varint(mut out, MURMUR3)
+    out.push_byte(0x30u8)
+    push_varint(mut out, fanout)
+    out
+}
+
+@overflow(wrap)
+priv fn mix(k: u64) -> u64 {
+    let x: u64 = k
+    x ^= x >> 33
+    x *= 0xff51afd7ed558ccd
+    x ^= x >> 33
+    x *= 0xc4ceb9fe1a85ec53
+    x ^ (x >> 33)
+}
+
+priv fn rotl(x: u64, n: u64) -> u64 { (x << n) | (x >> (64 - n)) }
+
+/// The first half of MurmurHash3 x64-128, which picks a name's place in a sharded folder.
+@overflow(wrap)
+pub fn murmur3(d: [u8]) -> u64 {
+    let c1: u64 = 0x87c37b91114253d5
+    let c2: u64 = 0x4cf5ad432745937f
+    let h1: u64 = 0
+    let h2: u64 = 0
+    let at: u64 = 0
+    while at + 16 <= d.len {
+        let k1: u64 = std.bytes.load_u64_le(d, at)
+        let k2: u64 = std.bytes.load_u64_le(d, at + 8)
+        h1 ^= rotl(k1 * c1, 31) * c2
+        h1 = (rotl(h1, 27) + h2) * 5 + 0x52dce729
+        h2 ^= rotl(k2 * c2, 33) * c1
+        h2 = (rotl(h2, 31) + h1) * 5 + 0x38495ab5
+        at += 16
+    }
+    let k1: u64 = 0
+    let k2: u64 = 0
+    for i in at..d.len {
+        let n: u64 = i - at
+        if n < 8 { k1 |= d[i].to_u64() << (n * 8) } else { k2 |= d[i].to_u64() << ((n - 8) * 8) }
+    }
+    h2 ^= rotl(k2 * c2, 33) * c1
+    h1 ^= rotl(k1 * c1, 31) * c2
+    h1 ^= d.len
+    h2 ^= d.len
+    h1 += h2
+    h2 += h1
+    mix(h1) + mix(h2)
+}
+
+/// The slot of a name with hash `h` at `depth` levels below the top of a sharded folder, or nothing
+/// once the hash is used up. Bits are taken from the top.
+pub fn shard_slot(h: u64, depth: u64, fanout: u64) -> Option<u64> {
+    let width: u64 = std.u64.trailing_zeros(fanout)
+    let used: u64 = width * (depth + 1)
+    if used > 64 { return .None }
+    .Some((h >> (64 - used)) & (fanout - 1))
+}
+
+/// How many hex digits lead a link's name in a sharded folder.
+pub fn shard_prefix_len(fanout: u64) -> u64 {
+    let n: u64 = 0
+    let x: u64 = fanout - 1
+    while x > 0 {
+        n += 1
+        x = x >> 4
+    }
+    n
+}

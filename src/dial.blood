@@ -1,0 +1,143 @@
+/// The asking side of Bitswap: connects to a peer and gets blocks from it.
+namespace bloodipfs
+
+@derive(Eq, Show)
+pub struct PeerAddress {
+    host: str,
+    port: u16,
+    id: str,
+    /// Named by the user, and so allowed to be in a private network.
+    trusted: bool = false,
+}
+
+pub fn PeerAddress.copy_of(a: PeerAddress) -> PeerAddress { PeerAddress { host: a.host.clone(), port: a.port, id: a.id.clone(), trusted: a.trusted } }
+
+/// Reads `/ip4/1.2.3.4/tcp/4001/p2p/12D3…`, or the same without the end if `id` is known. Only plain
+/// TCP counts.
+pub fn parse_peer(addr: str, id: str) -> Option<PeerAddress> {
+    let p = addr.split("/")
+    if p.len() < 5 || !p[0].is_empty() || p[3] != "tcp" { return .None }
+    if !(p[1] == "ip4" || p[1] == "ip6" || p[1] == "dns" || p[1] == "dns4" || p[1] == "dns6") || p[2].is_empty() { return .None }
+    let .Some(port) = parse_decimal(p[4]) else { return .None }
+    if port == 0 || port > 65_535 { return .None }
+    let who: str = id.clone()
+    if p.len() == 7 && (p[5] == "p2p" || p[5] == "ipfs") { who = p[6].clone() } else if p.len() != 5 { return .None }
+    // The usual form only. `k51…` and `bafz…` spell the same thing differently.
+    if !(who.starts_with("12D3") || who.starts_with("Qm")) { return .None }
+    .Some(PeerAddress { host: p[2].clone(), port: port.to_u16(), id: who })
+}
+
+/// Whether a stranger may name this address. Names are checked again once they are looked up.
+pub fn PeerAddress.is_public(a: PeerAddress) -> bool {
+    let ip = std.sys.IpAddr.parse(a.host) catch { _ => return a.host.contains(".") && !a.host.ends_with(".local") }
+    !http.is_private(ip.text())
+}
+
+priv const PATIENCE_NS: u64 = 10_000_000_000
+
+pub struct PeerLink { priv fd: i32, priv poll: std.sys.Poller, priv peer: Peer }
+
+/// Connects and shakes hands.
+pub fn PeerLink.dial(a: PeerAddress, id: Identity, store: Store) -> PeerLink
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Corrupt } {
+    let addrs: Vec<std.sys.SocketAddr> = []
+    if (try std.sys.IpAddr.parse(a.host)) is .Ok(ip) { addrs.push(std.sys.SocketAddr.from_ip(ip, a.port)) } else {
+        let hosts = http.HostLookup.resolve(a.host) catch { _ => fail Corrupt { what: "its name does not resolve" } }
+        for h in hosts { if (try std.sys.SocketAddr.parse_ip(h, a.port)) is .Ok(s) { if a.trusted || !http.is_private(h) { addrs.push(s) } } }
+    }
+    for s in addrs {
+        let made = try std.sys.Net.connect(s, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+        match move made {
+            .Ok(fd) => {
+                let raw: i32 = std.os.into_raw(move fd)
+                let l = try PeerLink.start(raw, a, id, store)
+                match move l {
+                    .Ok(link) => return link,
+                    .Err(e) => {
+                        close_raw(raw)
+                        fail Corrupt { what: e.what.clone() }
+                    },
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    fail Corrupt { what: "nobody answers" }
+}
+
+priv fn PeerLink.start(raw: i32, a: PeerAddress, id: Identity, store: Store) -> PeerLink
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Corrupt } {
+    let peer = Peer.new(true) catch { _ => fail Corrupt { what: "random numbers" } }
+    let poll = std.sys.Poll.open() catch { _ => fail Corrupt { what: "poller" } }
+    let l = PeerLink { fd: raw, poll: move poll, peer: move peer }
+    errdefer l.close_poll()
+    lend(raw) { fd => std.sys.Net.set_nonblocking(fd, true) catch { _ => {} } }
+    std.sys.Poll.register(mut l.poll, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable).with(.Writable)) catch { _ => fail Corrupt { what: "poller" } }
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    while !l.peer.is_open() { l.exchange(id, store, until)? }
+    if l.peer.remote_id() != a.id { fail Corrupt { what: "it is somebody else" } }
+    l
+}
+
+priv fn PeerLink.close_poll(mut l: PeerLink) needs { std.sys.Poll } { std.sys.Poll.close(mut l.poll) ?? () }
+
+pub fn PeerLink.close(mut l: PeerLink) needs { std.sys.Net, std.sys.Poll } {
+    l.close_poll()
+    close_raw(l.fd)
+}
+
+/// Waits until something can move, and moves it.
+priv fn PeerLink.exchange(mut l: PeerLink, id: Identity, store: Store, until: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Corrupt } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= until { fail Corrupt { what: "it does not answer" } }
+    let counters = PeerCounters {}
+    // Whoever delivers may also ask.
+    l.peer.work(store, mut counters)?
+    let interest = if l.peer.out.len() > 0 { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut l.poll, l.fd, std.sys.Token { raw: 1 }, interest) catch { _ => fail Corrupt { what: "poller" } }
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut l.poll, mut ready, .Some(until - now)) catch { _ => fail Corrupt { what: "poller" } }
+    if ready.len() == 0 { return }
+    if l.peer.out.len() > 0 {
+        let r: Result<u64, std.sys.IoError> = lend(l.fd) { fd => try std.sys.Net.send_from(fd, l.peer.out, 0) }
+        match r {
+            .Ok(n) => l.peer.out.consume(n),
+            .Err(e) => if !(e.kind is .WouldBlock) { fail Corrupt { what: "connection" } },
+        }
+    }
+    let rx = std.bytes.Bytes.with_capacity(262_144)
+    let r: Result<u64, std.sys.IoError> = lend(l.fd) { fd => try std.sys.Net.recv_upto(fd, mut rx, 262_144) }
+    match r {
+        .Ok(n) => {
+            if n == 0 { fail Corrupt { what: "connection, the peer closed it" } }
+            l.peer.feed(id, store, mut counters, rx)?
+        },
+        .Err(e) => if !(e.kind is .WouldBlock) { fail Corrupt { what: "connection" } },
+    }
+}
+
+/// Asks for all of `cids` and returns what came, checked, with its place in the list. The peer may
+/// think for a while, but not without delivering anything.
+pub fn PeerLink.ask(mut l: PeerLink, id: Identity, store: Store, cids: [Cid]) -> Vec<(u64, Vec<u8>)>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Corrupt } {
+    l.peer.want(cids)?
+    let open: Map<Digest, u64> = Map.new()
+    for i in 0..cids.len { if cids[i].digest() is .Some(d) { open.insert(d, i) } }
+    let got: Vec<(u64, Vec<u8>)> = []
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    while open.len() > 0 {
+        l.exchange(id, store, until)?
+        if l.peer.arrived.len() == 0 { continue }
+        until = std.sys.Clock.now() + PATIENCE_NS
+        let arrived: Vec<Arrival> = std.mem.replace(mut l.peer.arrived, [])
+        for a in move arrived {
+            match move a {
+                // The hash says which wish this is. Anything else was not asked for.
+                .Block(data) => if open.remove(digest_of(data)) is .Some(i) { got.push((i, move data)) },
+                .DontHave(c) => if c.digest() is .Some(d) { let _ = open.remove(d) },
+            }
+        }
+    }
+    got
+}

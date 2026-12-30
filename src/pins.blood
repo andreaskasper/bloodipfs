@@ -1,0 +1,61 @@
+/// Pins: roots that a clean-up keeps, with everything below them. One line each: the CID and a name.
+namespace bloodipfs
+
+@derive(Eq, Show)
+pub struct Pin { cid: Cid, name: str }
+
+pub fn Store.pins(s: Store) -> Vec<Pin> needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let path: str = "${s.dir}/pins"
+    if !std.sys.Fs.exists(path)? { return [] }
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail RepoError { what: "the pin list is damaged" }, _ => ? }
+    let out: Vec<Pin> = []
+    let lines = text.lines()
+    for l in lines {
+        let line: Vec<u8> = std.bytes.of_str(l)
+        if line.is_empty() { continue }
+        let gap: u64 = std.bytes.find_byte(line, 0, line.len(), ' ')
+        let cid = parse_cid(std.text.from_utf8_lossy(line.view_of()[0..gap])) catch { BadCid { .. } => fail RepoError { what: "the pin list is damaged" } }
+        out.push(Pin { cid: move cid, name: if gap < line.len() { std.text.from_utf8_lossy(line.view_of()[gap + 1..]) } else { "" } })
+    }
+    out
+}
+
+/// Needs the write lock, so that no clean-up runs between storing blocks and pinning them.
+priv fn Store.write_pins(s: Store, pins: Vec<Pin>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t: str = ""
+    for p in pins { t.push(if p.name.is_empty() { "${p.cid.text()}\n" } else { "${p.cid.text()} ${p.name}\n" }) }
+    std.sys.Fs.write_durable("${s.dir}/pins", t, .Stable)?
+}
+
+/// Adds or renames a pin. The write lock must be held.
+pub fn Store.pin(s: Store, c: Cid, name: str) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let pins = s.pins()?
+    let clean: str = name.replace("\n", " ").replace("\r", " ")
+    for i in 0..pins.len() {
+        if pins[i].cid == c {
+            if clean.is_empty() || pins[i].name == clean { return }
+            pins[i].name = clean
+            return s.write_pins(pins)?
+        }
+    }
+    pins.push(Pin { cid: c.copy_of(), name: clean })
+    s.write_pins(pins)?
+}
+
+/// Whether there was a pin to remove. The write lock must be held.
+pub fn Store.unpin(s: Store, c: Cid) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let pins = s.pins()?
+    let before: u64 = pins.len()
+    pins.retain({ p => p.cid != c })
+    if pins.len() == before { return false }
+    s.write_pins(pins)?
+    true
+}
+
+/// Deletes every block that no pin needs.
+pub fn Store.collect(mut s: Store) -> Swept needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt } {
+    s.lock()?
+    let live = new_seen()?
+    for p in s.pins()? { mark(s, p.cid, mut live)? }
+    s.sweep({ d => live.contains(d) })?
+}

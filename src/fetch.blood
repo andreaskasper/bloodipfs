@@ -1,0 +1,286 @@
+/// Blocks from the network, over HTTP or Bitswap: a router says who has a CID, and every block is
+/// checked against its hash before it is stored, so nobody on the way has to be trusted.
+namespace bloodipfs
+
+/// Where to ask.
+pub struct Sources {
+    /// Gateways that are always asked, after the providers. The only ones that may use plain HTTP.
+    pub gateways: Vec<str>,
+    /// Delegated routing endpoints (`/routing/v1`).
+    pub routers: Vec<str>,
+    /// Peers to ask first.
+    pub peers: Vec<PeerAddress>,
+}
+
+priv const BATCH: u64 = 64
+priv const IN_FLIGHT: u64 = 16
+/// Strangers to try over Bitswap.
+priv const MAX_PEERS: u64 = 6
+/// Failures in a row after which a source is left alone.
+priv const PATIENCE: u64 = 4
+
+/// How often a block goes round all sources if some of them had trouble.
+priv const ROUNDS: u64 = 3
+
+priv struct Origin {
+    /// The base of a gateway's URLs, or empty for a peer.
+    base: str,
+    peer: Option<PeerAddress>,
+    link: Option<PeerLink>,
+    failures: u64,
+    /// Not worth another try.
+    dead: bool,
+    /// The last trouble with it.
+    note: str,
+}
+
+priv fn web(base: str) -> Origin { Origin { base: base.clone(), peer: .None, link: .None, failures: 0, dead: false, note: "" } }
+
+/// A block on its way: the source to ask next, and whether one had trouble in this round rather than
+/// saying no.
+priv struct Want { cid: Cid, next: u64, round: u64, trouble: bool }
+
+/// Turns a provider's multiaddress into the base of its URLs. Only names over HTTPS count: a
+/// stranger's answer must not make this node call machines in its own network.
+pub fn http_base(addr: str) -> Option<str> {
+    let p = addr.split("/")
+    // "", "dns", host, "tcp", port, then "https" or "tls", "http"
+    if p.len() < 4 || !(p[1] == "dns" || p[1] == "dns4" || p[1] == "dns6") { return .None }
+    let host: str = p[2].clone()
+    if host.is_empty() || !host.contains(".") || std.bytes.of_str(host).any({ b => !(std.text.ascii_lower(b) >= 'a' && std.text.ascii_lower(b) <= 'z') && !(b >= '0' && b <= '9') && b != '.' && b != '-' }) { return .None }
+    let last: u8 = host.byte(host.len() - 1)
+    if last >= '0' && last <= '9' { return .None }
+    let i: u64 = 3
+    let port: u64 = 443
+    if p[3] == "tcp" {
+        if p.len() < 6 { return .None }
+        let .Some(n) = parse_decimal(p[4]) else { return .None }
+        if n == 0 || n > 65_535 { return .None }
+        port = n
+        i = 5
+    }
+    let secure: bool = p[i] == "https" || (p.len() > i + 1 && p[i] == "tls" && p[i + 1] == "http")
+    if !secure { return .None }
+    .Some(if port == 443 { "https://$host" } else { "https://$host:$port" })
+}
+
+/// Who has a CID: bases of gateways, and peers to ask over Bitswap.
+pub struct Providers { web: Vec<str>, peers: Vec<PeerAddress> }
+
+/// The providers a routing answer names, as far as this node can use them.
+pub fn parse_providers(body: [u8]) -> Providers {
+    let out = Providers { web: [], peers: [] }
+    let doc = std.json.Value.parse_bytes(body) catch { _ => return out }
+    if doc.get_view("Providers") is .Some(list) {
+        let i: u64 = 0
+        while list.at_view(i) is .Some(one) {
+            i += 1
+            let id: str = match one.get_view("ID") { .Some(v) => v.as_str().unwrap_or(""), .None => "" }
+            // One address per peer is enough.
+            let listed: bool = false
+            if one.get_view("Addrs") is .Some(addrs) {
+                let k: u64 = 0
+                while addrs.at_view(k) is .Some(a) {
+                    k += 1
+                    let text: str = a.as_str().unwrap_or("")
+                    if http_base(text) is .Some(b) { if !out.web.contains(b) { out.web.push(b.clone()) } }
+                    else if !listed && parse_peer(text, id) is .Some(p) { if p.is_public() {
+                        listed = true
+                        out.peers.push(p.copy_of())
+                    } }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Asks the routers who has `c`.
+pub fn find_providers(c: Cid, routers: [str]) -> Providers needs { http.Client } {
+    let out = Providers { web: [], peers: [] }
+    for r in routers {
+        let req = http.ClientRequest.get("$r/routing/v1/providers/${c.text()}").with_timeout(http.ClientTimeout { total_ms: 15_000 }).with_max_response_bytes(4_194_304)
+        let resp = http.Client.execute(req) catch { _ => continue }
+        if resp.status != 200u16 { continue }
+        let got = parse_providers(resp.body)
+        for b in got.web { if !out.web.contains(b) && out.web.len() < 16 { out.web.push(b.clone()) } }
+        for p in got.peers { if out.peers.len() < MAX_PEERS { out.peers.push(p.copy_of()) } }
+    }
+    out
+}
+
+/// The blocks a peer delivers, as the number of the want and the checked bytes. Connects first if
+/// necessary. A failure means that this peer is of no use.
+priv fn Origin.ask_peer(mut o: Origin, id: Identity, store: Store, cids: [Cid]) -> Vec<(u64, Vec<u8>)>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Corrupt } {
+    let .Some(address) = o.peer else { fail Corrupt { what: "source" } }
+    if o.link is .None { o.link = .Some(PeerLink.dial(address, id, store)?) }
+    let link: Option<PeerLink> = std.mem.replace(mut o.link, .None)
+    match move link {
+        .Some(l0) => {
+            let l: PeerLink = move l0
+            let got = l.ask(id, store, cids) catch { Corrupt { what } => {
+                l.close()
+                fail Corrupt { what: what.clone() }
+            } }
+            o.link = .Some(move l)
+            got
+        },
+        .None => fail Corrupt { what: "source" },
+    }
+}
+
+/// Who was asked and what went wrong, one per line.
+priv fn reasons(sources: [Origin]) -> str {
+    if sources.len == 0 { return ", as nobody claims to have it" }
+    let out: str = ""
+    for s in sources {
+        let who: str = match s.peer { .Some(p) => "${p.host} port ${p.port}", .None => s.base.clone() }
+        out.push("\n  $who: ${if s.note.is_empty() { "does not have it" } else { s.note }}")
+    }
+    out
+}
+
+priv fn hang_up(mut sources: Vec<Origin>) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..sources.len() {
+        let link: Option<PeerLink> = std.mem.replace(mut sources[i].link, .None)
+        match move link { .Some(l0) => { let l: PeerLink = move l0; l.close() }, .None => {} }
+    }
+}
+
+/// Brings `root` and everything below it into the repository and pins it. What is here already is
+/// not asked for again, so an interrupted fetch goes on where it stopped.
+pub fn fetch_dag(mut store: Store, id: Identity, root: Cid, name: str, from: Sources, say: |u64, u64| -> ())
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup } fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt } {
+    let sources: Vec<Origin> = []
+    defer hang_up(mut sources)
+    for p in from.peers { sources.push(Origin { base: "", peer: .Some(p.copy_of()), link: .None, failures: 0, dead: false, note: "" }) }
+    let known = find_providers(root, from.routers)
+    for b in known.web { sources.push(web(b)) }
+    for p in known.peers { sources.push(Origin { base: "", peer: .Some(p.copy_of()), link: .None, failures: 0, dead: false, note: "" }) }
+    for g in from.gateways { sources.push(web(g)) }
+    let blocks: u64 = 0
+    let bytes: u64 = 0
+    // A clean-up in another process may take blocks away again before they are pinned.
+    for _ in 0..3 {
+        let seen = new_seen()?
+        let todo: Vec<Cid> = [root.copy_of()]
+        let wanted: Vec<Want> = []
+        while todo.len() > 0 || wanted.len() > 0 {
+            while wanted.len() < BATCH && (try todo.pop()).ok() is .Some(c) {
+                if c.digest() is .Some(d) {
+                    if seen.contains(d) { continue }
+                    seen.insert(d, ())
+                    if store.find(d) is .None {
+                        wanted.push(Want { cid: move c, next: 0, round: 1, trouble: false })
+                        continue
+                    }
+                    if c.codec == RAW { continue }
+                }
+                let next = links_of(c, store.need(c)?)?
+                next.reverse()
+                for n in move next { todo.push(move n) }
+            }
+            if wanted.len() == 0 { continue }
+            let batch: Vec<Want> = std.mem.replace(mut wanted, [])
+            let reqs: Vec<http.ClientRequest> = []
+            let asked: Vec<u64> = []
+            for i in 0..batch.len() {
+                while batch[i].next < sources.len() && (sources[batch[i].next].dead || sources[batch[i].next].failures >= PATIENCE) {
+                    batch[i].next += 1
+                    if !sources[batch[i].next - 1].dead { batch[i].trouble = true }
+                }
+                if batch[i].next >= sources.len() {
+                    if sources.len() == 0 || !batch[i].trouble || batch[i].round >= ROUNDS { fail RepoError { what: "nobody could deliver ${batch[i].cid.text()}${reasons(sources)}" } }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+                    for k in 0..sources.len() { sources[k].failures = 0 }
+                    batch[i].next = 0
+                    batch[i].round += 1
+                    batch[i].trouble = false
+                }
+                if !sources[batch[i].next].base.is_empty() {
+                    let req = http.ClientRequest.get("${sources[batch[i].next].base}/ipfs/${batch[i].cid.text()}?format=raw")
+                        .with_timeout(http.ClientTimeout { total_ms: 60_000 }).with_max_response_bytes(MAX_BLOCK)
+                    reqs.push(req.with_header("Accept", "application/vnd.ipld.raw") catch { _ => fail RepoError { what: "a gateway address is not valid" } })
+                    asked.push(i)
+                }
+            }
+            let good: Vec<(u64, Vec<u8>)> = []
+            // 200 delivered, 404 honestly not there, 0 trouble.
+            let status: Vec<u16> = Vec.filled(batch.len(), 404)
+            for s in 0..sources.len() {
+                if sources[s].peer is .None { continue }
+                let mine: Vec<u64> = []
+                let cids: Vec<Cid> = []
+                for i in 0..batch.len() { if batch[i].next == s {
+                    mine.push(i)
+                    cids.push(batch[i].cid.copy_of())
+                } }
+                if mine.len() == 0 { continue }
+                let got = sources[s].ask_peer(id, store, cids) catch { Corrupt { what } => {
+                    sources[s].dead = true
+                    sources[s].note = what.clone()
+                    []
+                } }
+                for g in move got {
+                    status[mine[g.0]] = 200u16
+                    good.push((mine[g.0], g.1.clone()))
+                }
+            }
+            if reqs.len() > 0 {
+                let k: u64 = 0
+                for r in move http.Client.execute_all(reqs, IN_FLIGHT) {
+                    let i: u64 = asked[k]
+                    k += 1
+                    status[i] = match move r {
+                        .Ok(resp) => if resp.status == 200u16 {
+                            if batch[i].cid.digest() == .Some(digest_of(resp.body)) {
+                                good.push((i, resp.body.clone()))
+                                200u16
+                            } else {
+                                sources[batch[i].next].note = "sends wrong data"
+                                0u16
+                            }
+                        } else if resp.status == 404u16 || resp.status == 410u16 { 404u16 } else {
+                            sources[batch[i].next].note = "status ${resp.status}"
+                            0u16
+                        },
+                        .Err(e) => {
+                            sources[batch[i].next].note = match e { .Request { kind, .. } => "$kind", .Response { .. } => "its answer is broken" }
+                            0u16
+                        },
+                    }
+                }
+            }
+            for i in 0..batch.len() {
+                let at: u64 = batch[i].next
+                // "Not found" is an honest answer and no reason to avoid a source.
+                if status[i] == 0u16 { sources[at].failures += 1 } else { sources[at].failures = 0 }
+                if status[i] != 200u16 { wanted.push(Want { cid: batch[i].cid.copy_of(), next: at + 1, round: batch[i].round, trouble: batch[i].trouble || status[i] == 0u16 }) }
+            }
+            if good.len() > 0 {
+                store.lock()?
+                for g in good {
+                    if batch[g.0].cid.digest() is .Some(d) { let _ = store.put(d, g.1)? }
+                    blocks += 1
+                    bytes += g.1.len()
+                }
+                store.commit()?
+                store.unlock()?
+                for g in good {
+                    let links = links_of(batch[g.0].cid, g.1)?
+                    links.reverse()
+                    for l in move links { todo.push(move l) }
+                }
+                say(blocks, bytes)
+            }
+        }
+        store.lock()?
+        let marked = new_seen()?
+        let whole: bool = try { mark(store, root, mut marked)?; true } catch { NotHere { .. } => false, _ => ? }
+        if whole { store.pin(root, name)? }
+        store.unlock()?
+        if whole { return }
+    }
+    fail RepoError { what: "blocks disappear while they arrive; is another process cleaning up?" }
+}

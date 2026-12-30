@@ -1,0 +1,199 @@
+/// Content identifiers: a codec and a hash, as text and as bytes.
+namespace bloodipfs
+
+pub const RAW: u64 = 0x55
+pub const DAG_PB: u64 = 0x70
+pub const DAG_CBOR: u64 = 0x71
+pub const DAG_JSON: u64 = 0x129
+pub const LIBP2P_KEY: u64 = 0x72
+
+priv const SHA2_256: u64 = 0x12
+/// The data itself takes the place of its hash.
+priv const IDENTITY: u64 = 0x00
+/// The limit of IPIP-512.
+priv const MAX_IDENTITY: u64 = 128
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Digest { raw: [u8; 32] }
+
+/// Keyed, because whoever chooses a block's content influences its hash.
+impl std.SipHash for Digest {
+    @inline
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13_le(std.bytes.load_u64_le(x.raw, 0), 8) }
+}
+
+pub fn digest_of(data: [u8]) -> Digest { Digest { raw: std.crypto.sha256(data) } }
+
+pub fn Digest.at(b: [u8], at: u64) -> Digest requires at + 32 <= b.len {
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 { raw[i] = b[at + i] }
+    Digest { raw }
+}
+
+pub fn Digest.cmp_to(a: Digest, b: Digest) -> Ordering { std.bytes.cmp(a.raw, b.raw) }
+
+/// What a CID points to.
+@derive(Eq, Show)
+pub enum Hashed {
+    Sha256(Digest),
+    /// A tiny block that travels inside its CID.
+    Inline(Vec<u8>),
+}
+
+@derive(Eq, Show)
+pub struct Cid { version: u8, codec: u64, hash: Hashed }
+
+/// A CID that cannot be read, or uses something bloodipfs does not know.
+@derive(Eq, Show)
+pub struct BadCid { text: str, why: str }
+
+pub fn Cid.of(codec: u64, d: Digest) -> Cid { Cid { version: 1, codec, hash: .Sha256(d) } }
+
+pub fn Cid.digest(c: Cid) -> Option<Digest> { if c.hash is .Sha256(d) { .Some(d) } else { .None } }
+
+pub fn Cid.copy_of(c: Cid) -> Cid {
+    Cid { version: c.version, codec: c.codec, hash: match c.hash { .Sha256(d) => .Sha256(d), .Inline(v) => .Inline(v.clone()) } }
+}
+
+pub fn Cid.push_bytes(c: Cid, mut out: std.bytes.Bytes) {
+    if c.version == 1 {
+        out.push_byte(1u8)
+        push_varint(mut out, c.codec)
+    }
+    match c.hash {
+        .Sha256(d) => {
+            out.push_byte(SHA2_256.to_u8())
+            out.push_byte(32u8)
+            out.push_bytes(d.raw)
+        },
+        .Inline(v) => {
+            out.push_byte(IDENTITY.to_u8())
+            push_varint(mut out, v.len())
+            out.push_bytes(v)
+        },
+    }
+}
+
+pub fn Cid.to_bytes(c: Cid) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(40)
+    c.push_bytes(mut out)
+    out
+}
+
+/// How many bytes `push_bytes` writes.
+pub fn Cid.byte_len(c: Cid) -> u64 {
+    let head: u64 = if c.version == 1 { 1 + varint_len(c.codec) } else { 0 }
+    head + (match c.hash { .Sha256(_) => 34, .Inline(v) => 1 + varint_len(v.len()) + v.len() })
+}
+
+/// Reads a CID at `at` and moves past it.
+pub fn read_cid(b: [u8], mut at: u64) -> Cid fails { Corrupt } {
+    if b.len >= at + 34 && b[at] == 0x12u8 && b[at + 1] == 32u8 {
+        let d = Digest.at(b, at + 2)
+        at += 34
+        return Cid { version: 0, codec: DAG_PB, hash: .Sha256(d) }
+    }
+    if read_varint(b, mut at)? != 1 { fail Corrupt { what: "CID version" } }
+    let codec = read_varint(b, mut at)?
+    let kind = read_varint(b, mut at)?
+    let len = read_varint(b, mut at)?
+    if len > b.len - at { fail Corrupt { what: "CID length" } }
+    if kind == SHA2_256 && len == 32 {
+        let d = Digest.at(b, at)
+        at += 32
+        return Cid { version: 1, codec, hash: .Sha256(d) }
+    }
+    if kind == IDENTITY && len <= MAX_IDENTITY {
+        let v: Vec<u8> = b[at..at + len].to_vec()
+        at += len
+        return Cid { version: 1, codec, hash: .Inline(move v) }
+    }
+    fail Corrupt { what: "hash function 0x${std.enc.hex_str([(kind >> 8 & 255).to_u8(), (kind & 255).to_u8()])}, only sha2-256 is supported" }
+}
+
+priv const BASE58: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+priv const BASE36: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// Writes `data` as a number in the base of `alphabet`, leading zeros kept.
+priv fn radix_encode(data: [u8], alphabet: [u8]) -> str {
+    let digits: Vec<u8> = []
+    let base: u64 = alphabet.len
+    let zeros: u64 = 0
+    while zeros < data.len && data[zeros] == 0u8 { zeros += 1 }
+    for b in data[zeros..] {
+        let carry: u64 = b.to_u64()
+        for i in 0..digits.len() {
+            carry += digits[i].to_u64() << 8
+            digits[i] = (carry % base).to_u8()
+            carry = carry / base
+        }
+        while carry > 0 {
+            digits.push((carry % base).to_u8())
+            carry = carry / base
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(zeros + digits.len())
+    for _ in 0..zeros { out.push_byte(alphabet[0]) }
+    for i in 0..digits.len() { out.push_byte(alphabet[digits[digits.len() - 1 - i].to_u64()]) }
+    out.to_str() ?? ""
+}
+
+priv fn radix_decode(text: [u8], alphabet: [u8]) -> Option<Vec<u8>> {
+    // Quadratic, so no more than the longest CID needs.
+    if text.len > 256 { return .None }
+    let base: u64 = alphabet.len
+    let zeros: u64 = 0
+    while zeros < text.len && text[zeros] == alphabet[0] { zeros += 1 }
+    let low: Vec<u8> = []
+    for c in text[zeros..] {
+        let carry: u64 = std.bytes.find_byte(alphabet, 0, alphabet.len, c)
+        if carry == alphabet.len { return .None }
+        for i in 0..low.len() {
+            carry += low[i].to_u64() * base
+            low[i] = (carry & 255).to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            low.push((carry & 255).to_u8())
+            carry = carry >> 8
+        }
+    }
+    for _ in 0..zeros { low.push(0u8) }
+    low.reverse()
+    .Some(move low)
+}
+
+pub fn base58(data: [u8]) -> str { radix_encode(data, BASE58) }
+
+/// The usual text form: `Qm…` for version 0, base32 for version 1.
+pub fn Cid.text(c: Cid) -> str {
+    let raw = c.to_bytes()
+    if c.version == 0u8 { return base58(raw) }
+    "b${std.text.ascii_lower_str(std.enc.base32_str(raw, .StandardNoPad))}"
+}
+
+priv fn cid_bytes(t: [u8]) -> Option<Vec<u8>> {
+    if t.len < 2 { return .None }
+    if t.len == 46 && t[0] == 'Q' && t[1] == 'm' { return radix_decode(t, BASE58) }
+    let rest: [u8] = t[1..]
+    match t[0] {
+        'b' => {
+            if rest.any({ x => x >= 'A' && x <= 'Z' }) { return .None }
+            (try std.enc.base32_decode_vec(std.bytes.of_str(std.text.ascii_upper_str(std.text.from_utf8_lossy(rest))), .StandardNoPad)).ok()
+        },
+        'B' => (try std.enc.base32_decode_vec(rest, .StandardNoPad)).ok(),
+        'z' => radix_decode(rest, BASE58),
+        'k' => radix_decode(rest, BASE36),
+        'f' | 'F' => (try std.enc.hex_decode_vec(std.text.from_utf8_lossy(rest))).ok(),
+        _ => .None,
+    }
+}
+
+pub fn parse_cid(text: str) -> Cid fails { BadCid } {
+    let .Some(raw) = cid_bytes(text) else { fail BadCid { text: text.clone(), why: "not a CID" } }
+    let at: u64 = 0
+    let c = read_cid(raw, mut at) catch { Corrupt { what } => fail BadCid { text: text.clone(), why: "unsupported $what" } }
+    if at != raw.len() { fail BadCid { text: text.clone(), why: "trailing bytes" } }
+    if c.version == 0u8 && std.bytes.of_str(text)[0] != 'Q' { fail BadCid { text: text.clone(), why: "version 0 must start with Qm" } }
+    c
+}

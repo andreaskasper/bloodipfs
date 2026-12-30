@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documentation &middot; bloodipfs</title>
+<meta name="description" content="Commands, settings, gateway, API, peers and metrics of bloodipfs.">
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Documentation &middot; bloodipfs">
+<meta property="og:description" content="Commands, settings, gateway, API, peers and metrics of bloodipfs.">
+<meta property="og:url" content="https://andreaskasper.github.io/bloodipfs/docs.html">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img src="logo.svg" alt=""> bloodipfs</a>
+    <div class="header-actions">
+      <button class="icon-btn nav-toggle" type="button" aria-expanded="false" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+      </button>
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch theme">
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+    </div>
+    <nav class="nav">
+      <a href="index.html">Overview</a>
+      <a href="docs.html" aria-current="page">Docs</a>
+      <a href="deploy.html">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodipfs">GitHub&nbsp;&rarr;</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap doc-layout">
+<aside class="toc">
+    <strong>On this page</strong>
+    <a href="#quick-start">Quick start</a>
+    <a href="#commands">Commands</a>
+    <a href="#settings">Settings</a>
+    <a href="#gateway">Gateway</a>
+    <a href="#api">API</a>
+    <a href="#peers">Peers</a>
+    <a href="#fetch">Fetching</a>
+    <a href="#announce">Being found</a>
+    <a href="#metrics">Metrics</a>
+    <a href="#storage">Storage</a>
+    <a href="#testing">Tests and benchmarks</a>
+  </aside>
+
+  <div class="doc-body">
+<section id="quick-start">
+<h1 style="font-size:clamp(1.9rem,4vw,2.6rem)">Documentation</h1>
+<p class="lede">Everything the program can do, with the settings that go with it.</p>
+<h2>Quick start</h2>
+<div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">docker</span></div>
+<pre data-lang="shell">git clone https://github.com/andreaskasper/bloodipfs
+cd bloodipfs
+docker compose up -d --build
+echo "hello" | docker compose exec -T bloodipfs bipfs add -q -</pre></div><p>To build it yourself you need Linux, Blood 0.0.28, Clang 16 or newer and <code>lld</code>:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">cd src
+blood build --release --lto full -o ../build/bloodipfs
+sudo install ../build/bloodipfs /usr/local/bin/
+sudo ln -s bloodipfs /usr/local/bin/bipfs</pre></div><p>Then:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">bipfs add -r photos/
+bipfs serve &amp;
+curl http://127.0.0.1:8080/ipfs/bafybei.../</pre></div>
+</section>
+<section id="commands">
+<h2>Commands</h2>
+<div class="tool"><h4>bipfs add PATH… <span class="badge badge-read">local</span></h4><p>Adds files, and with <code>-r</code> folders. Prints a CID for each item, the folder last, and pins what you named. <code>-</code> reads from stdin.</p><p class="args"><b>-r</b> recursive &middot; <b>-w</b> wrap in a folder, to keep the name &middot; <b>-H</b> include hidden files &middot; <b>-q</b> only the CIDs of what you named &middot; <b>-n</b> compute, store nothing &middot; <b>--nocopy</b> leave the data where it is &middot; <b>--no-pin</b></p></div><div class="tool"><h4>bipfs cat · get · ls CID[/PATH] <span class="badge badge-read">local</span></h4><p>Writes a file to stdout, a file or folder to disk, or lists a folder. Also accepts <code>/ipfs/&hellip;</code> and <code>ipfs://&hellip;</code>.</p><p class="args"><b>get -o TARGET</b> where to put it</p></div><div class="tool"><h4>bipfs diff CID CID <span class="badge badge-read">local</span></h4><p>What was added, removed and changed between two folders. Equal parts are skipped without reading them.</p></div><div class="tool"><h4>bipfs fetch CID <span class="badge badge-write">network</span></h4><p>Brings a CID and everything below it here and pins it. What is here already is not asked for again, so an interrupted fetch continues.</p><p class="args"><b>--peer /ip4/&hellip;/tcp/&hellip;/p2p/&hellip;</b> ask this node first</p></div><div class="tool"><h4>bipfs serve <span class="badge badge-write">network</span></h4><p>Runs the gateway, the API and the peer-to-peer node until it receives SIGINT or SIGTERM.</p></div><div class="tool"><h4>bipfs announce [CID…] <span class="badge badge-write">network</span></h4><p>Publishes a signed advertisement for all pins, or for these CIDs. See <a href="#announce">being found</a>.</p><p class="args"><b>--remove CID</b> take it back</p></div><div class="tool"><h4>bipfs pin add · rm · ls, bipfs gc <span class="badge badge-read">local</span></h4><p>Pins are roots that stay, with everything below them. <code>gc</code> deletes the rest.</p></div><div class="tool"><h4>bipfs verify <span class="badge badge-read">local</span></h4><p>Reads every block and compares its hash.</p><p class="args"><b>--reindex</b> rebuild the index from the packs first</p></div><div class="tool"><h4>bipfs car export CID · car import FILE… <span class="badge badge-read">local</span></h4><p>CAR files hold a CID with all its blocks. Version 1 is written, 1 and 2 are read. <code>-</code> works for both.</p><p class="args"><b>-o FILE</b> &middot; <b>--no-pin</b></p></div><div class="tool"><h4>bipfs block CID · stat · id · init <span class="badge badge-read">local</span></h4><p>One raw block; sizes and counts; the node&rsquo;s identity; an empty repository, which other commands also create by themselves.</p></div><p>The exit code is <code>0</code>, <code>1</code> for trouble and <code>2</code> for a command that makes no sense. Results go to stdout, messages to stderr.</p>
+</section>
+<section id="settings">
+<h2>Settings</h2>
+<p>Environment variables, all optional. A value that makes no sense stops the start with a message.</p><div class="table-wrap"><table><thead><tr><th>Variable</th><th>Default</th><th>Purpose</th></tr></thead><tbody>
+<tr><td><code>BLOODIPFS_PATH</code></td><td><code>~/.bloodipfs</code></td><td>Where the repository is. For every command.</td></tr>
+<tr><td><code>BIPFS_GATEWAY</code></td><td><code>127.0.0.1:8080</code></td><td>Address of the gateway, or <code>off</code>.</td></tr>
+<tr><td><code>BIPFS_TRUSTLESS</code></td><td><code>0</code></td><td><code>1</code> serves raw blocks and CARs only.</td></tr>
+<tr><td><code>BIPFS_API</code></td><td><code>127.0.0.1:5001</code></td><td>Address of the API, or <code>off</code>. Whoever reaches it can write.</td></tr>
+<tr><td><code>BIPFS_SWARM</code></td><td><code>127.0.0.1:4001</code></td><td>Address for peers, or <code>off</code>.</td></tr>
+<tr><td><code>BIPFS_PUBLIC_SWARM</code></td><td>&mdash;</td><td>How others reach that port, like <code>/ip4/203.0.113.7/tcp/4001</code>. Comma separated.</td></tr>
+<tr><td><code>BIPFS_PUBLIC_URL</code></td><td>&mdash;</td><td>How others reach the gateway, like <code>https://ipfs.example.com</code>.</td></tr>
+<tr><td><code>BIPFS_MAX_CONNECTIONS</code></td><td><code>1000</code></td><td>Gateway connections at the same time.</td></tr>
+<tr><td><code>BIPFS_MAX_PEERS</code></td><td><code>256</code></td><td>Peers at the same time.</td></tr>
+<tr><td><code>BIPFS_ROUTERS</code></td><td><code>https://delegated-ipfs.dev</code></td><td>Who <code>fetch</code> asks where a CID is. Empty for nobody.</td></tr>
+<tr><td><code>BIPFS_GATEWAYS</code></td><td><code>https://trustless-gateway.link</code></td><td>Gateways <code>fetch</code> always tries last. Empty for none.</td></tr>
+<tr><td><code>BIPFS_INDEXERS</code></td><td><code>https://cid.contact</code></td><td>Who <code>announce</code> tells.</td></tr>
+</tbody></table></div>
+</section>
+<section id="gateway">
+<h2>Gateway</h2>
+<div class="table-wrap"><table><thead><tr><th>Path</th><th>What it does</th></tr></thead><tbody>
+<tr><td><code>/ipfs/&lt;cid&gt;[/path]</code></td><td>A file, with ranges, or a folder as a page. A folder with an <code>index.html</code> shows that.</td></tr>
+<tr><td><code>&hellip;?format=raw</code></td><td>One block, for clients that check the hash themselves.</td></tr>
+<tr><td><code>&hellip;?format=car</code></td><td>Many blocks. <code>dag-scope=block</code>, <code>entity</code> or <code>all</code>, <code>entity-bytes=from:to</code> and <code>car-dups=y</code> work as specified.</td></tr>
+<tr><td><code>&hellip;?format=dag-json</code></td><td><code>dag-cbor</code>, <code>json</code> and <code>cbor</code> too, for blocks that have this form already. Nothing is converted.</td></tr>
+<tr><td><code>&hellip;?filename=&hellip;&amp;download=true</code></td><td>Another name, or a download.</td></tr>
+<tr><td><code>/ipni/v1/ad/&hellip;</code></td><td>Advertisements, for indexers.</td></tr>
+<tr><td><code>/metrics</code>, <code>/health</code></td><td>Prometheus metrics, and <code>ok</code>.</td></tr>
+</tbody></table></div><p>The <code>Accept</code> header works in place of <code>format</code>. The gateway only serves what is in the repository. It never fetches for a visitor, so a stranger cannot fill your disk.</p><div class="note"><strong>Pages share an origin.</strong> Every site under <code>/ipfs/</code> can see the browser storage of the others. That is true of all path gateways. For the public, set <code>BIPFS_TRUSTLESS=1</code>.</div>
+</section>
+<section id="api">
+<h2>API</h2>
+<p>A part of Kubo's RPC API, so that its command line and programs written for it can use this node:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">ipfs --api /ip4/127.0.0.1/tcp/5001 add -r photos/
+ipfs --api /ip4/127.0.0.1/tcp/5001 cat bafy...</pre></div><p><code>/api/v0/version</code> <code>/api/v0/id</code> <code>/api/v0/repo/stat</code> <code>/api/v0/add</code> <code>/api/v0/cat</code> <code>/api/v0/block/get</code> <code>/api/v0/block/stat</code> <code>/api/v0/ls</code> <code>/api/v0/dag/export</code> <code>/api/v0/pin/add</code> <code>/api/v0/pin/rm</code> <code>/api/v0/pin/ls</code></p><p>Requests must be POST, and anything with an <code>Origin</code> or <code>Referer</code> header is refused, so that a web page cannot use it behind your back. There is no password: keep it on <code>127.0.0.1</code>.</p>
+</section>
+<section id="peers">
+<h2>Peers</h2>
+<p>The node speaks libp2p over TCP with Noise and Yamux, and serves blocks over Bitswap 1.2. By default only programs on this machine can connect. To open it, set <code>BIPFS_SWARM=0.0.0.0:4001</code> and tell others where it is with <code>BIPFS_PUBLIC_SWARM</code>. <code>bipfs id</code> shows the peer ID.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">on another machine, with Kubo</span></div>
+<pre data-lang="shell">ipfs swarm connect /ip4/203.0.113.7/tcp/4001/p2p/12D3KooW...
+ipfs pin add bafybei...</pre></div><p>This node does not go looking for peers, and does not ask for blocks over the connections of others. <code>fetch</code> opens its own.</p>
+</section>
+<section id="fetch">
+<h2>Fetching</h2>
+<p><code>fetch</code> asks a router who has the CID. It tries providers over HTTPS first, then up to six peers over Bitswap, then the gateways from <code>BIPFS_GATEWAYS</code>. Every block is checked against its hash, so none of them has to be trusted with the content. They do learn what you are looking for.</p><p>If a source fails four times in a row, the next one takes over. If all fail, the message lists who was asked and what each said.</p>
+</section>
+<section id="announce">
+<h2>Being found</h2>
+<p>Nobody finds a CID that nobody announced. The gateway has to be reachable from the internet, usually behind a proxy with HTTPS:</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">shell</span></div>
+<pre data-lang="shell">export BIPFS_PUBLIC_URL=https://ipfs.example.com
+bipfs announce              # all pins
+bipfs announce bafybei...   # or just this one</pre></div><p>This writes a signed advertisement and tells cid.contact, which then reads it from <code>/ipni/v1/ad/</code> on the gateway. From then on, others find the CID there and get it over HTTPS. Repeating the command announces new pins only. <code>--remove</code> withdraws one.</p><div class="note warn"><strong>Announcing is publishing.</strong> The list of all blocks becomes public, together with your address. A withdrawal reaches the indexers, but not whoever copied it before.</div>
+</section>
+<section id="metrics">
+<h2>Metrics</h2>
+<p><code>/metrics</code> in the Prometheus text format. All names start with <code>bloodipfs_</code>.</p><div class="table-wrap wrap-first"><table><thead><tr><th>Metric</th><th>Type</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>requests_total{kind}</code></td><td>counter</td><td><code>raw</code>, <code>car</code>, <code>file</code>, <code>folder</code>, <code>other</code>.</td></tr>
+<tr><td><code>responses_total{outcome}</code></td><td>counter</td><td><code>ok</code>, <code>client_error</code>, <code>server_error</code>.</td></tr>
+<tr><td><code>responses_aborted_total</code></td><td>counter</td><td>Answers that broke off because a block was missing or unreadable.</td></tr>
+<tr><td><code>sent_bytes_total</code></td><td>counter</td><td>Bytes the gateway sent.</td></tr>
+<tr><td><code>connections_open</code></td><td>gauge</td><td>Gateway connections.</td></tr>
+<tr><td><code>connections_accepted_total</code>, <code>connections_refused_total</code></td><td>counter</td><td>Accepted, and closed at the limit.</td></tr>
+<tr><td><code>peers_connected</code></td><td>gauge</td><td>Peers over libp2p.</td></tr>
+<tr><td><code>peers_accepted_total</code>, <code>peers_failed_total</code></td><td>counter</td><td>Accepted, and dropped after a protocol error.</td></tr>
+<tr><td><code>bitswap_wants_total</code>, <code>bitswap_blocks_sent_total</code>, <code>bitswap_sent_bytes_total</code></td><td>counter</td><td>What peers asked for and got.</td></tr>
+<tr><td><code>blocks</code>, <code>repository_bytes</code></td><td>gauge</td><td>Size of the repository.</td></tr>
+<tr><td><code>uptime_seconds</code></td><td>gauge</td><td>Seconds since the start.</td></tr>
+</tbody></table></div><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">prometheus.yml</span></div>
+<pre data-lang="yaml">scrape_configs:
+  - job_name: bloodipfs
+    static_configs:
+      - targets: ["127.0.0.1:8080"]</pre></div><p>Worth an alert: <code>responses_aborted_total</code> going up at all. A block is missing or damaged then, and <code>bipfs verify</code> says which.</p>
+</section>
+<section id="storage">
+<h2>Storage</h2>
+<p>Blocks lie one after the other in packs of up to 1 GiB, with an index of 52 bytes per block beside them. One process writes at a time, and the others wait for it. Reading never waits. <a href="https://github.com/andreaskasper/bloodipfs/blob/main/docs/design.md">The design document</a> describes the format.</p><p>With <code>--nocopy</code> the repository only remembers where a file is. If the file changes or moves, its blocks are gone, and reading them fails with a message instead of returning wrong data.</p><p>For a backup, copy the folder while nothing writes to it, or export what matters with <code>bipfs car export</code>.</p>
+</section>
+<section id="testing">
+<h2>Tests and benchmarks</h2>
+<div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">from the repository root</span></div>
+<pre data-lang="shell">(cd src &amp;&amp; blood test)
+python3 test/e2e.py build/bloodipfs
+python3 test/kubo.py build/bloodipfs /path/to/ipfs
+python3 test/peers.py build/bloodipfs /path/to/ipfs
+sh test/conformance.sh build/bloodipfs</pre></div><p>They cover the commands, broken and hostile input, identical CIDs with Kubo, Bitswap in both directions, and the gateway suite of the IPFS project.</p><div class="code"><div class="code-head"><span class="dots"><i></i><i></i><i></i></span><span class="name">benchmarks</span></div>
+<pre data-lang="shell">python3 test/bench/add.py build/bloodipfs /path/to/ipfs
+clang -O2 -o build/get_load test/bench/get_load.c
+python3 test/bench/gateway.py build/bloodipfs /path/to/ipfs build/get_load</pre></div>
+</section>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div>&copy; <span data-year>2026</span> <a href="https://github.com/andreaskasper">Andreas Kasper</a> &middot; MIT licensed</div>
+    <nav class="foot-links">
+      <a href="docs.html">Docs</a>
+      <a href="deploy.html">Deployment</a>
+      <a href="security.html">Security</a>
+      <a href="roadmap.html">Roadmap</a>
+      <a href="https://github.com/andreaskasper/bloodipfs">GitHub</a>
+      <a href="https://github.com/andreaskasper/bloodipfs/issues">Issues</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="site.js"></script>
+</body>
+</html>

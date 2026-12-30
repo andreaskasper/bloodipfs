@@ -1,0 +1,35 @@
+namespace bloodipfs
+
+test "CIDs survive the trip through text" {
+    for t in ["bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku", "QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn", "bafkqaaa"] {
+        assert parse_cid(t)?.text() == t
+    }
+    let c = parse_cid("bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku")?
+    assert c == Cid.of(RAW, digest_of(b""))
+    assert parse_cid("f01551220${std.enc.hex_32(digest_of(b"").raw)}")? == c
+    assert parse_cid("BAFKREIHDWDCEFGH4DQKJV67UZCMW7OJEE6XEDZDETOJUZJEVTENXQUVYKU")? == c
+    assert parse_cid("z${base58(c.to_bytes())}")? == c
+    assert c.byte_len() == c.to_bytes().len()
+}
+
+test "what is not a CID is refused" {
+    for t in ["", "b", "Qm", "hello", "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyk", "bafkrei!", "zzzz0", "QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3N0",
+        // blake3
+        "bafkr4ihkr4ld3m4gqkjf4reryxsy2s5tkbxprqkow6fin2iiyvreuzzab4"] {
+        assert (try parse_cid(t)).is_err()
+    }
+}
+
+test "varints" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let n: u64 = r.next() >> (r.next() % 64)
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, n)
+        let at: u64 = 0
+        assert read_varint(out, mut at)? == n
+        assert at == out.len() && at == varint_len(n)
+    }
+    let at: u64 = 0
+    assert (try read_varint(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", mut at)).is_err()
+}

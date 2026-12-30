@@ -1,0 +1,37 @@
+namespace bloodipfs
+
+test "requests are read in place" {
+    let b = b"GET /ipfs/x/a%20b?format=car&filename=a+b HTTP/1.1\r\nHost: h\r\nACCEPT: x/y\r\nRange: bytes=1-2\r\n\r\nGET"
+    let .Done { req } = parse_request(b, 0) else { assert false; return }
+    assert std.bytes.eq(slice_of(b, req.path), b"/ipfs/x/a%20b")
+    assert std.bytes.eq(slice_of(b, req.accept), b"x/y")
+    assert query_value(slice_of(b, req.query), b"format") == .Some("car")
+    assert query_value(slice_of(b, req.query), b"filename") == .Some("a b")
+    assert query_value(slice_of(b, req.query), b"name") == .None
+    assert req.keep_alive && !req.old && req.end == b.len - 3
+    assert decode_path(b"/a%20b%ff") == .Some(b"/a b\xff".to_vec())
+    assert decode_path(b"%2") == .None && decode_path(b"%zz") == .None
+}
+
+test "requests that make no sense are refused" {
+    assert parse_request(b"GET / HTTP/1.1\r\n", 0) == .Partial
+    assert parse_request(b"POST / HTTP/1.1\r\n\r\n", 0) == .Refused { status: 405 }
+    assert parse_request(b"GET x HTTP/1.1\r\n\r\n", 0) == .Refused { status: 400 }
+    assert parse_request(b"GET /\r\n\r\n", 0) == .Refused { status: 400 }
+    assert parse_request(b"GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n", 0) == .Refused { status: 400 }
+    assert parse_request(b"\r\n\r\n", 0) == .Refused { status: 405 }
+}
+
+test "ranges" {
+    assert parse_range(b"bytes=0-0", 10) == .Part { from: 0, to: 1 }
+    assert parse_range(b"bytes=5-", 10) == .Part { from: 5, to: 10 }
+    assert parse_range(b"bytes=-3", 10) == .Part { from: 7, to: 10 }
+    assert parse_range(b"bytes=-30", 10) == .Part { from: 0, to: 10 }
+    assert parse_range(b"bytes=2-99", 10) == .Part { from: 2, to: 10 }
+    assert parse_range(b"bytes=10-", 10) == .Impossible
+    assert parse_range(b"bytes=-0", 10) == .Impossible
+    assert parse_range(b"bytes=3-2", 10) == .Whole
+    assert parse_range(b"bytes=1-2,4-5", 10) == .Part { from: 1, to: 3 }
+    assert parse_range(b"items=1-2", 10) == .Whole
+    assert parse_range(b"bytes=x-2", 10) == .Whole
+}

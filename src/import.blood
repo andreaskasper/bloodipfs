@@ -1,0 +1,360 @@
+/// Files and folders into blocks, with the parameters of the profile `unixfs-v1-2025` (IPIP-499):
+/// CIDv1, SHA-256, raw leaves of 1 MiB, at most 1024 links per node, balanced trees, and folders that
+/// turn into a HAMT with 256 slots once their block would exceed 256 KiB.
+namespace bloodipfs
+
+pub const CHUNK: u64 = 1_048_576
+pub const MAX_LINKS: u64 = 1_024
+priv const FOLDER_LIMIT: u64 = 262_144
+priv const FANOUT: u64 = 256
+/// New data between two commits of a long import, so that an interruption costs little.
+priv const COMMIT_EVERY: u64 = 4_294_967_296
+
+@derive(Copy)
+pub struct AddOptions {
+    /// Remember where the data is instead of copying it.
+    pub nocopy: bool = false,
+    /// Take files that start with a dot, too.
+    pub hidden: bool = false,
+    /// Compute CIDs and store nothing.
+    pub only_hash: bool = false,
+}
+
+/// Something that got a CID.
+@derive(Eq, Show)
+pub struct Added { path: str, cid: Cid, size: u64 }
+
+/// Something in a folder, or a file on its way into the store.
+priv struct Item {
+    /// Below what was asked for, for messages and names.
+    label: str,
+    path: str,
+    kind: std.sys.FileKind,
+    size: u64,
+    modified: i64,
+    children: Vec<u64>,
+    /// The finished item: its CID and the size of everything under it.
+    root: Option<Link>,
+}
+
+/// One chunk between reading and writing. `buf` starts with the record header.
+priv struct Slot {
+    buf: std.bytes.Bytes,
+    path: str,
+    at: u64,
+    want: u64,
+    item: u64,
+    digest: Digest,
+    failed: Option<std.sys.IoError>,
+    place: Option<Place>,
+    fd: i32,
+}
+
+priv fn Slot.empty() -> Slot {
+    Slot {
+        buf: std.bytes.Bytes.new(), path: "", at: 0, want: 0, item: 0, digest: Digest { raw: [0u8; 32] }, failed: .None, place: .None, fd: -1,
+    }
+}
+
+priv fn slots() -> Vec<Slot> needs { std.tasks.Tasks } {
+    let n: u64 = std.num.clamp<u64>(std.tasks.Tasks.width() * 8, 32, 256)
+    let out: Vec<Slot> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(Slot.empty()) }
+    out
+}
+
+priv fn read_slot(mut s: Slot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.want == 0 { return }
+    let fd = std.sys.Fs.open(s.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let have: u64 = 0
+    while have < s.want {
+        let got = std.sys.Fs.read_at(fd, s.at + have, s.want - have, mut s.buf)?
+        if got == 0 { return }
+        have += got
+    }
+}
+
+/// Reads (unless `filled`), hashes and stores the first `n` slots, each step on all cores.
+priv fn flush(mut store: Store, mut slots: Vec<Slot>, n: u64, filled: bool, opts: AddOptions, items: [Item])
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RepoError } {
+    std.tasks.par_for_chunks_mut(mut slots.slice_mut(0, n), 1) { _, mut one =>
+        if !filled {
+            one[0].buf.clear()
+            one[0].buf.resize(HEADER, 0u8)
+            let r = try read_slot(mut one[0])
+            if r is .Err(e) { one[0].failed = .Some(e.clone()) }
+        }
+        one[0].digest = digest_of(one[0].buf.view_range(HEADER, one[0].buf.len()))
+    }
+    for i in 0..n {
+        if slots[i].failed is .Some(e) { fail e.clone() }
+        let len: u64 = slots[i].buf.len() - HEADER
+        if len != slots[i].want { fail RepoError { what: "${slots[i].path} became shorter while it was read" } }
+        slots[i].place = .None
+        if opts.only_hash { continue }
+        if opts.nocopy && len > 0 {
+            let it = items[slots[i].item]
+            let _ = store.put_ref(slots[i].digest, len, Source { path: it.path.clone(), at: slots[i].at, size: it.size, modified: it.modified })?
+        } else if store.find(slots[i].digest) is .None {
+            let p = store.claim(slots[i].digest, len, len, false)?
+            put_header(mut slots[i].buf.slice_mut(0, HEADER), len, len, false, slots[i].digest)
+            slots[i].fd = store.raw_fd(p)
+            slots[i].place = .Some(p)
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut slots.slice_mut(0, n), 1) { _, mut one =>
+        if one[0].place is .Some(p) {
+            let r = try write_record(one[0].fd, p, one[0].buf)
+            if r is .Err(e) { one[0].failed = .Some(e.clone()) }
+        }
+    }
+    for i in 0..n { if slots[i].failed is .Some(e) { fail e.clone() } }
+}
+
+priv fn keep(mut store: Store, opts: AddOptions, data: [u8]) -> Digest needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let d = digest_of(data)
+    if !opts.only_hash { let _ = store.put(d, data)? }
+    d
+}
+
+/// Puts a tree over the chunks of a file. Returns a link to its top.
+priv fn build_file(mut store: Store, opts: AddOptions, chunks: [Digest], size: u64) -> Link needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let level: Vec<Link> = Vec.with_capacity(chunks.len)
+    let covers: Vec<u64> = Vec.with_capacity(chunks.len)
+    for i in 0..chunks.len {
+        let n: u64 = std.num.min<u64>(CHUNK, size - i * CHUNK)
+        level.push(Link { cid: Cid.of(RAW, chunks[i]), name: [], size: n })
+        covers.push(n)
+    }
+    while level.len() > 1 {
+        let up: Vec<Link> = []
+        let up_covers: Vec<u64> = []
+        let at: u64 = 0
+        while at < level.len() {
+            let end: u64 = std.num.min<u64>(at + MAX_LINKS, level.len())
+            let bytes: u64 = 0
+            let below: u64 = 0
+            for i in at..end {
+                bytes += covers[i]
+                below += level[i].size
+            }
+            let node = encode_node(level.view_of()[at..end], file_data(bytes, covers.view_of()[at..end]))
+            up.push(Link { cid: Cid.of(DAG_PB, keep(mut store, opts, node)?), name: [], size: below + node.len() })
+            up_covers.push(bytes)
+            at = end
+        }
+        level = move up
+        covers = move up_covers
+    }
+    level[0].copy_of()
+}
+
+/// Stores a folder with these entries, sharded if it is too big for one block.
+pub fn build_folder(mut store: Store, opts: AddOptions, move entries: Vec<Link>) -> Link needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    let len: u64 = 4
+    let below: u64 = 0
+    for e in entries {
+        len += e.wire_len()
+        below += e.size
+    }
+    if len <= FOLDER_LIMIT {
+        let node = encode_node(entries, folder_data())
+        return Link { cid: Cid.of(DAG_PB, keep(mut store, opts, node)?), name: [], size: below + node.len() }
+    }
+    let hashed: Vec<(u64, u64)> = []
+    for i in 0..entries.len() { hashed.push((murmur3(entries[i].name), i)) }
+    hashed.sort_by { a, b => a.0.cmp(b.0) }
+    build_shard(mut store, opts, entries, hashed, 0)?
+}
+
+priv fn build_shard(mut store: Store, opts: AddOptions, entries: [Link], hashed: [(u64, u64)], depth: u64) -> Link
+    needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    let links: Vec<Link> = []
+    let bits: [u8; 32] = [0u8; 32]
+    let below: u64 = 0
+    let at: u64 = 0
+    while at < hashed.len {
+        let .Some(slot) = shard_slot(hashed[at].0, depth, FANOUT) else { fail RepoError { what: "two names in a folder have the same hash" } }
+        let end: u64 = at + 1
+        while end < hashed.len && shard_slot(hashed[end].0, depth, FANOUT) == .Some(slot) { end += 1 }
+        let name: Vec<u8> = [std.enc.hex_digit_upper(slot >> 4), std.enc.hex_digit_upper(slot & 15)]
+        let l: Link = if end == at + 1 {
+            name.push_bytes(entries[hashed[at].1].name)
+            entries[hashed[at].1].copy_of()
+        } else {
+            build_shard(mut store, opts, entries, hashed[at..end], depth + 1)?
+        }
+        l.name = move name
+        below += l.size
+        links.push(move l)
+        bits[31 - slot / 8] = bits[31 - slot / 8] | (1u8 << (slot % 8).to_u8())
+        at = end
+    }
+    let first: u64 = 0
+    while first < 31 && bits[first] == 0u8 { first += 1 }
+    let node = encode_node(links, shard_data(bits[first..], FANOUT))
+    Link { cid: Cid.of(DAG_PB, keep(mut store, opts, node)?), name: [], size: below + node.len() }
+}
+
+priv fn stat_item(path: str, label: str) -> Item needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    Item { label: label.clone(), path: path.clone(), kind: st.kind, size: st.len, modified: st.modified.ns, children: [], root: .None }
+}
+
+/// Collects a folder's contents. Children come after their folder.
+priv fn walk(mut items: Vec<Item>, opts: AddOptions, warn: |str| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].kind is .Dir {
+            for e in std.sys.Fs.list(items[i].path)? {
+                if !opts.hidden && e.name.starts_with(".") { continue }
+                let path: str = std.path.join(items[i].path, e.name)
+                let label: str = "${items[i].label}/${e.name}"
+                match e.kind {
+                    .Symlink => items.push(Item { label, path, kind: .Symlink, size: 0, modified: 0, children: [], root: .None }),
+                    .File | .Dir => items.push(stat_item(path, label)?),
+                    _ => {
+                        warn("skipped $label: neither file nor folder")
+                        continue
+                    },
+                }
+                let new: u64 = items.len() - 1
+                items[i].children.push(new)
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn name_of(label: str) -> Vec<u8> {
+    let at: u64 = label.len()
+    while at > 0 && label.byte(at - 1) != '/' { at -= 1 }
+    std.bytes.of_str(label[at..])
+}
+
+/// Adds a file or a folder with everything in it. `tell` hears of each finished item and of the bytes
+/// done so far; the last item is the one asked for.
+pub fn add_path(mut store: Store, path: str, opts: AddOptions, tell: |Added| -> Result<(), std.sys.IoError>, progress: |u64, u64| -> (), warn: |str| -> ()) -> Link
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RepoError } {
+    let full = std.sys.Fs.resolve(path)?
+    let top = std.text.from_utf8_lossy(name_of(full))
+    let items: Vec<Item> = [stat_item(full, if top.is_empty() { "/" } else { top })?]
+    if !(items[0].kind is .File | .Dir) { fail RepoError { what: "$path is neither a file nor a folder" } }
+    walk(mut items, opts, warn)?
+    let total: u64 = 0
+    for it in items { if it.kind is .File { total += it.size } }
+    let pool = slots()
+    let used: u64 = 0
+    let done: u64 = 0
+    let since: u64 = 0
+    let chunks: Vec<Digest> = []
+    for i in 0..items.len() {
+        if !(items[i].kind is .File) { continue }
+        let at: u64 = 0
+        loop {
+            let want: u64 = std.num.min<u64>(CHUNK, items[i].size - at)
+            pool[used].path = items[i].path.clone()
+            pool[used].at = at
+            pool[used].want = want
+            pool[used].item = i
+            used += 1
+            at += want
+            done += want
+            since += want
+            if used == pool.len() {
+                flush(mut store, mut pool, used, false, opts, items)?
+                gather(mut store, opts, pool, used, mut items, mut chunks)?
+                used = 0
+                progress(done, total)
+                if since >= COMMIT_EVERY && !opts.only_hash {
+                    store.commit()?
+                    since = 0
+                }
+            }
+            if at >= items[i].size { break }
+        }
+    }
+    flush(mut store, mut pool, used, false, opts, items)?
+    gather(mut store, opts, pool, used, mut items, mut chunks)?
+    progress(done, total)
+    // Children have higher numbers than their folder, so going backwards finds them finished.
+    let i: u64 = items.len()
+    while i > 0 {
+        i -= 1
+        match items[i].kind {
+            .Dir => {
+                let entries: Vec<Link> = []
+                for c in items[i].children {
+                    let .Some(r) = items[c].root else { fail RepoError { what: "${items[c].label} got lost" } }
+                    entries.push(Link { cid: r.cid.copy_of(), name: name_of(items[c].label), size: r.size })
+                }
+                items[i].root = .Some(build_folder(mut store, opts, move entries)?)
+            },
+            .Symlink => {
+                let node = encode_node([], symlink_data(std.bytes.of_str(std.sys.Fs.read_link(items[i].path)?)))
+                items[i].root = .Some(Link { cid: Cid.of(DAG_PB, keep(mut store, opts, node)?), name: [], size: node.len() })
+            },
+            _ => {},
+        }
+        if items[i].root is .Some(r) { tell(Added { path: items[i].label.clone(), cid: r.cid.copy_of(), size: r.size })? }
+    }
+    let .Some(root) = items[0].root else { fail RepoError { what: "nothing was added" } }
+    let out = root.copy_of()
+    out.name = name_of(items[0].label)
+    out
+}
+
+/// Hands finished chunks to their files, and closes files whose last chunk is here.
+priv fn gather(mut store: Store, opts: AddOptions, pool: [Slot], used: u64, mut items: Vec<Item>, mut chunks: Vec<Digest>)
+    needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    for k in 0..used {
+        let i: u64 = pool[k].item
+        chunks.push(pool[k].digest)
+        if pool[k].at + pool[k].want >= items[i].size {
+            items[i].root = .Some(build_file(mut store, opts, chunks, items[i].size)?)
+            chunks.clear()
+        }
+    }
+}
+
+/// Adds whatever `fill` appends until it returns 0. Takes the write lock once there is something to
+/// store.
+pub fn add_stream(mut store: Store, opts: AddOptions, fill: |mut std.bytes.Bytes| -> Result<u64, std.sys.IoError>) -> Link
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, RepoError } {
+    let opts: AddOptions = AddOptions { nocopy: false, ..opts }
+    let pool = slots()
+    let chunks: Vec<Digest> = []
+    let size: u64 = 0
+    let since: u64 = 0
+    // What one read brought beyond the end of a chunk.
+    let rest = std.bytes.Bytes.new()
+    let ended: bool = false
+    while !ended {
+        let used: u64 = 0
+        while used < pool.len() && !ended {
+            pool[used].buf.clear()
+            pool[used].buf.resize(HEADER, 0u8)
+            while rest.len() < CHUNK && !ended { if fill(mut rest)? == 0 { ended = true } }
+            let n: u64 = std.num.min<u64>(CHUNK, rest.len())
+            if n == 0 && size > 0 { break }
+            pool[used].buf.push_bytes(rest.view_range(0, n))
+            rest.consume(n)
+            if rest.len() > 0 { ended = false }
+            pool[used].want = n
+            size += n
+            since += n
+            used += 1
+        }
+        // Not earlier: whoever feeds this may be slow, and others want to write, too.
+        if !opts.only_hash { store.lock()? }
+        flush(mut store, mut pool, used, true, opts, [])?
+        for k in 0..used { chunks.push(pool[k].digest) }
+        if since >= COMMIT_EVERY && !opts.only_hash {
+            store.commit()?
+            since = 0
+        }
+    }
+    build_file(mut store, opts, chunks, size)?
+}
