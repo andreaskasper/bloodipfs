@@ -17,6 +17,11 @@ Files
   ls CID[/PATH]                        list a folder
   diff CID CID                         what changed between two folders
 
+Drive
+  mount FOLDER [CID|NAME]              show the pins, or one folder, as a read-only drive until Ctrl-C
+      --allow-other   for all users, not only this one
+      Called as `bloodfs FOLDER [CID|NAME]`, the program does just that.
+
 Network
   serve                                run the gateway, the API and the peer-to-peer node
   fetch CID|NAME [--peer ADDRESS]      bring a CID, or what a name points to, here and pin it

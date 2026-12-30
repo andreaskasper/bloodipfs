@@ -1,0 +1,427 @@
+/// bloodfs: a repository as a read-only filesystem, for every program that can open a file. Speaks the
+/// kernel's FUSE protocol directly. This half has no I/O of its own: a request goes in as bytes, and
+/// the answer comes out as bytes.
+namespace bloodipfs
+
+priv const OP_LOOKUP: u32 = 1
+priv const OP_FORGET: u32 = 2
+priv const OP_GETATTR: u32 = 3
+priv const OP_READLINK: u32 = 5
+priv const OP_OPEN: u32 = 14
+priv const OP_READ: u32 = 15
+priv const OP_STATFS: u32 = 17
+priv const OP_RELEASE: u32 = 18
+priv const OP_INIT: u32 = 26
+priv const OP_OPENDIR: u32 = 27
+priv const OP_READDIR: u32 = 28
+priv const OP_RELEASEDIR: u32 = 29
+priv const OP_INTERRUPT: u32 = 36
+priv const OP_DESTROY: u32 = 38
+priv const OP_BATCH_FORGET: u32 = 42
+priv const OP_READDIRPLUS: u32 = 44
+
+priv const ENOENT: i32 = 2
+priv const EIO: i32 = 5
+priv const ENOTDIR: i32 = 20
+priv const EISDIR: i32 = 21
+priv const EINVAL: i32 = 22
+priv const EROFS: i32 = 30
+priv const ENOSYS: i32 = 38
+
+/// Content behind a CID never changes, so the kernel may remember it for a day. What a pin's name
+/// stands for may change.
+priv const LONG_S: u64 = 86_400
+priv const SHORT_S: u64 = 1
+/// The largest answer to a read, and the largest request.
+pub const FUSE_BUFFER: u64 = 1_048_576 + 4_096
+/// Checked blocks at hand, so that small reads do not hash the same block again and again.
+priv const CACHED: u64 = 32
+
+@derive(Copy, Eq)
+priv enum Sort { Pins, Folder, File, Link }
+
+priv struct Inode { cid: Cid, sort: Sort, size: u64, parent: u64, name: Vec<u8>, lookups: u64, gen: u64, used: bool }
+
+priv struct Entry { name: Vec<u8>, cid: Cid }
+
+/// An open folder: its entries as they were when it was opened.
+priv struct Handle { entries: Vec<Entry>, used: bool }
+
+priv struct Cached { digest: Digest, bytes: std.bytes.Bytes, last: u64 }
+
+pub struct Mount {
+    /// Number 1, the root, is at 0.
+    nodes: Vec<Inode>,
+    free: Vec<u64>,
+    /// Inodes by parent and name.
+    known: std.SecureMap<Vec<u8>, u64>,
+    handles: Vec<Handle>,
+    cache: Vec<Cached>,
+    clock: u64,
+    uid: u32,
+    gid: u32,
+    pub over: bool,
+}
+
+/// A filesystem whose root is `root`, or a folder with all pins if there is none.
+pub fn Mount.new(root: Option<Cid>, uid: u32, gid: u32) -> Mount needs { std.sys.Random } fails { std.os.Errno } {
+    let top = Inode { cid: Cid.of(RAW, digest_of(b"")), sort: .Pins, size: 0, parent: 1, name: [], lookups: 1, gen: 0, used: true }
+    if root is .Some(c) {
+        top.cid = c.copy_of()
+        top.sort = .Folder
+    }
+    Mount { nodes: [move top], free: [], known: std.SecureMap.with_key(std.crypto.SipKey.random()?), handles: [], cache: [], clock: 0, uid, gid, over: false }
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len { return 0 }
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at).to_u64() | (u32_at(b, at + 4).to_u64() << 32) }
+
+/// Why a request failed, as an errno.
+priv struct Refused { code: i32 }
+
+/// Answers one request from the kernel. Nothing comes back for those that want no answer.
+pub fn Mount.answer(mut m: Mount, store: Store, req: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    if req.len < 40 || u32_at(req, 0).to_u64() != req.len { return out }
+    let op: u32 = u32_at(req, 4)
+    let node: u64 = u64_at(req, 16)
+    let body: [u8] = req[40..]
+    out.push_bytes([0u8; 16])
+    if op == OP_FORGET || op == OP_BATCH_FORGET || op == OP_INTERRUPT {
+        if op == OP_FORGET { m.forget(node, u64_at(body, 0)) }
+        if op == OP_BATCH_FORGET {
+            let n: u64 = std.num.min<u64>(u32_at(body, 0).to_u64(), body.len / 16)
+            for i in 0..n { m.forget(u64_at(body, 8 + i * 16), u64_at(body, 16 + i * 16)) }
+        }
+        out.clear()
+        return out
+    }
+    let code: i32 = try {
+        m.act(store, op, node, body, mut out)?
+        0
+    } catch {
+        Refused { code } => code,
+        BadPath { .. } => ENOENT,
+        NotHere { .. } => EIO,
+        Corrupt { .. } => EIO,
+        RepoError { .. } => EIO,
+        std.sys.IoError { .. } => EIO,
+    }
+    if code != 0 { out.truncate(16) }
+    let len: u32 = out.len().to_u32()
+    // A negative errno, as two's complement.
+    let status: u32 = if code == 0 { 0u32 } else { (4_294_967_296u64 - code.to_u64()).to_u32() }
+    let head = std.bytes.Bytes.with_capacity(16)
+    head.push_u32_le(len)
+    head.push_u32_le(status)
+    head.push_u64_le(u64_at(req, 8))
+    for i in 0u64..16 { out.set(i, head.byte(i)) }
+    out
+}
+
+priv fn Mount.act(mut m: Mount, store: Store, op: u32, node: u64, body: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Refused, BadPath, NotHere, Corrupt, RepoError, std.sys.IoError } {
+    if op == OP_INIT {
+        if u32_at(body, 0) != 7u32 || u32_at(body, 4) < 28u32 { fail Refused { code: EINVAL } }
+        // ASYNC_READ, DO_READDIRPLUS, READDIRPLUS_AUTO, NO_OPEN, PARALLEL_DIROPS, MAX_PAGES, CACHE_SYMLINKS
+        let wanted: u32 = 1u32 | (1u32 << 13) | (1u32 << 14) | (1u32 << 17) | (1u32 << 18) | (1u32 << 22) | (1u32 << 23)
+        out.push_u32_le(7u32)
+        out.push_u32_le(31u32)
+        out.push_u32_le(u32_at(body, 8))
+        out.push_u32_le(u32_at(body, 12) & wanted)
+        // Requests in the background, and from how many on it counts as busy.
+        out.push_u32_le(64u32 | (48u32 << 16))
+        out.push_u32_le(4_096u32)
+        out.push_u32_le(1u32)
+        out.push_u32_le(256u32)
+        out.push_bytes([0u8; 32])
+        return
+    }
+    if op == OP_DESTROY {
+        m.over = true
+        return
+    }
+    if op == OP_STATFS {
+        let blocks: u64 = store.disk_size() / 4_096
+        out.push_u64_le(blocks)
+        out.push_u64_le(0)
+        out.push_u64_le(0)
+        out.push_u64_le(store.count())
+        out.push_u64_le(0)
+        out.push_u32_le(4_096u32)
+        out.push_u32_le(255u32)
+        out.push_u32_le(4_096u32)
+        out.push_bytes([0u8; 28])
+        return
+    }
+    if op == OP_RELEASEDIR {
+        let h: u64 = u64_at(body, 0)
+        if h < m.handles.len() {
+            m.handles[h].entries = []
+            m.handles[h].used = false
+        }
+        return
+    }
+    if node == 0 || node > m.nodes.len() || !m.nodes[node - 1].used { fail Refused { code: ENOENT } }
+    let i: u64 = node - 1
+    let sort: Sort = m.nodes[i].sort
+    let is_folder: bool = sort is .Pins | .Folder
+    match op {
+        1u32 => {
+            if !is_folder { fail Refused { code: ENOTDIR } }
+            let name: [u8] = body[0..std.bytes.find_byte(body, 0, body.len, 0u8)]
+            let c = m.find(store, i, name)?
+            m.push_entry_out(store, node, name, c, mut out)?
+        },
+        3u32 => {
+            out.push_u64_le(if sort is .Pins { SHORT_S } else { LONG_S })
+            out.push_u64_le(0)
+            m.push_attr(i, mut out)
+        },
+        5u32 => {
+            if !(sort is .Link) { fail Refused { code: EINVAL } }
+            let c = m.nodes[i].cid.copy_of()
+            match thing_of(c, store.need(c)?)? {
+                .Symlink { target } => out.push_bytes(target),
+                _ => fail Refused { code: EINVAL },
+            }
+        },
+        // Opening needs nothing from here. The kernel remembers that and stops asking.
+        14u32 => fail Refused { code: if is_folder { EISDIR } else if u32_at(body, 0) & 3u32 != 0u32 { EROFS } else { ENOSYS } },
+        15u32 => {
+            if is_folder { fail Refused { code: EISDIR } }
+            m.read(store, i, u64_at(body, 8), u32_at(body, 16).to_u64(), mut out)?
+        },
+        18u32 => {},
+        27u32 => {
+            if !is_folder { fail Refused { code: ENOTDIR } }
+            let entries = m.entries(store, i)?
+            let h: u64 = m.handles.len()
+            for k in 0..m.handles.len() { if !m.handles[k].used { h = k } }
+            if h == m.handles.len() { m.handles.push(Handle { entries: move entries, used: true }) } else { m.handles[h] = Handle { entries: move entries, used: true } }
+            out.push_u64_le(h)
+            // KEEP_CACHE and CACHE_DIR for what never changes.
+            out.push_u32_le(if sort is .Pins { 0u32 } else { 10u32 })
+            out.push_u32_le(0u32)
+        },
+        28u32 | 44u32 => {
+            if !is_folder { fail Refused { code: ENOTDIR } }
+            m.list(store, node, body, op == OP_READDIRPLUS, mut out)?
+        },
+        // Everything that would change something.
+        4u32 | 6u32 | 8u32 | 9u32 | 10u32 | 11u32 | 12u32 | 13u32 | 16u32 | 21u32 | 24u32 | 35u32 | 43u32 | 45u32 => fail Refused { code: EROFS },
+        _ => fail Refused { code: ENOSYS },
+    }
+}
+
+/// How a pin is called in the root folder: by its name, or by its CID.
+priv fn pin_label(p: Pin) -> str {
+    let n: str = match split_name(p.name) { .Some(s) => s.0.clone(), .None => p.name.clone() }
+    if is_safe_name(n) && n != "." && std.bytes.of_str(n).len() < 256 { n } else { p.cid.text() }
+}
+
+priv fn Mount.entries(m: Mount, store: Store, i: u64) -> Vec<Entry> needs { std.sys.Fs } fails { NotHere, Corrupt, RepoError, std.sys.IoError, BadPath } {
+    let out: Vec<Entry> = []
+    if m.nodes[i].sort is .Pins {
+        for p in store.pins()? {
+            let label = pin_label(p)
+            // Two pins with the same name: the later one is called by its CID.
+            if out.any({ e => std.bytes.eq(e.name, std.bytes.of_str(label)) }) { label = p.cid.text() }
+            out.push(Entry { name: std.bytes.of_str(label), cid: p.cid.copy_of() })
+        }
+        return out
+    }
+    // Names that a path cannot hold stay out of sight.
+    for l in listing(store, m.nodes[i].cid)? { if is_safe_name(l.name) && l.name.len() < 256 { out.push(Entry { name: l.name.clone(), cid: l.cid.copy_of() }) } }
+    out
+}
+
+/// The CID behind a name in the folder with index `i`.
+priv fn Mount.find(m: Mount, store: Store, i: u64, name: [u8]) -> Cid needs { std.sys.Fs } fails { Refused, NotHere, Corrupt, RepoError, std.sys.IoError, BadPath } {
+    if !(m.nodes[i].sort is .Pins) {
+        let opened: Vec<Cid> = []
+        return step(store, m.nodes[i].cid, name, mut opened)?
+    }
+    for e in m.entries(store, i)? { if std.bytes.eq(e.name, name) { return e.cid.copy_of() } }
+    // Any CID works, pinned or not, as long as it is here.
+    let c = parse_cid(std.text.from_utf8_lossy(name)) catch { _ => fail Refused { code: ENOENT } }
+    if !store.has(c) { fail Refused { code: ENOENT } }
+    c
+}
+
+/// What a CID looks like as a file.
+priv fn sort_of(store: Store, c: Cid) -> (Sort, u64) needs { std.sys.Fs } fails { NotHere, Corrupt, RepoError, std.sys.IoError } {
+    if c.codec == RAW {
+        // Saves reading a whole leaf for its length.
+        if c.digest() is .Some(d) {
+            let .Some(p) = store.find(d) else { fail NotHere { cid: c.text() } }
+            return (.File, p.len.to_u64())
+        }
+    }
+    let block = store.need(c)?
+    match thing_of(c, block)? {
+        .Folder { .. } => (.Folder, 0),
+        .File { size } => (.File, size),
+        .Symlink { target } => (.Link, target.len()),
+        // CBOR and the like: the bytes of the block.
+        .Other => (.File, block.len()),
+    }
+}
+
+/// Finds or makes the inode for an entry and counts one lookup.
+priv fn Mount.meet(mut m: Mount, store: Store, parent: u64, name: [u8], c: Cid) -> u64 needs { std.sys.Fs } fails { NotHere, Corrupt, RepoError, std.sys.IoError } {
+    let key: Vec<u8> = []
+    key.push_u64_le(parent)
+    key.push_bytes(name)
+    if m.known.get_cloned(key) is .Some(i) {
+        if m.nodes[i].cid == c {
+            m.nodes[i].lookups += 1
+            return i
+        }
+    }
+    let (sort, size) = sort_of(store, c)?
+    let i: u64 = m.nodes.len()
+    let one = Inode { cid: c.copy_of(), sort, size, parent, name: name.to_vec(), lookups: 1, gen: 0, used: true }
+    if (try m.free.pop()).ok() is .Some(k) {
+        i = k
+        one.gen = m.nodes[k].gen + 1
+        m.nodes[k] = move one
+    } else { m.nodes.push(move one) }
+    m.known.insert(move key, i)
+    i
+}
+
+/// The kernel gives `n` lookups of an inode back.
+priv fn Mount.forget(mut m: Mount, node: u64, n: u64) {
+    if node <= 1 || node > m.nodes.len() || !m.nodes[node - 1].used { return }
+    let i: u64 = node - 1
+    m.nodes[i].lookups = std.u64.saturating_sub(m.nodes[i].lookups, n)
+    if m.nodes[i].lookups > 0 { return }
+    let key: Vec<u8> = []
+    key.push_u64_le(m.nodes[i].parent)
+    key.push_bytes(m.nodes[i].name)
+    // The name may stand for a newer inode already.
+    if m.known.get_cloned(key) == .Some(i) { let _ = m.known.remove(key) }
+    m.nodes[i].used = false
+    m.nodes[i].name = []
+    m.free.push(i)
+}
+
+priv fn Mount.push_attr(m: Mount, i: u64, mut out: std.bytes.Bytes) {
+    let size: u64 = m.nodes[i].size
+    out.push_u64_le(i + 1)
+    out.push_u64_le(size)
+    out.push_u64_le((size + 511) / 512)
+    // Three times in seconds, then their fractions. IPFS does not keep any.
+    out.push_bytes([0u8; 36])
+    out.push_u32_le(match m.nodes[i].sort { .Pins => 0o40555u32, .Folder => 0o40555u32, .File => 0o100444u32, .Link => 0o120444u32 })
+    out.push_u32_le(1u32)
+    out.push_u32_le(m.uid)
+    out.push_u32_le(m.gid)
+    out.push_u32_le(0u32)
+    out.push_u32_le(4_096u32)
+    out.push_u32_le(0u32)
+}
+
+priv fn Mount.push_entry_out(mut m: Mount, store: Store, parent: u64, name: [u8], c: Cid, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { NotHere, Corrupt, RepoError, std.sys.IoError } {
+    let i: u64 = m.meet(store, parent, name, c)?
+    let may_change: bool = m.nodes[parent - 1].sort is .Pins
+    out.push_u64_le(i + 1)
+    out.push_u64_le(m.nodes[i].gen)
+    out.push_u64_le(if may_change { SHORT_S } else { LONG_S })
+    out.push_u64_le(LONG_S)
+    out.push_u64_le(0)
+    m.push_attr(i, mut out)
+}
+
+/// Writes as many entries as fit, from the offset the kernel asks for. Offsets count entries, after
+/// `.` and `..`.
+priv fn Mount.list(mut m: Mount, store: Store, node: u64, body: [u8], plus: bool, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Refused, NotHere, Corrupt, RepoError, std.sys.IoError } {
+    let h: u64 = u64_at(body, 0)
+    let at: u64 = u64_at(body, 8)
+    let room: u64 = 16 + std.num.min<u64>(u32_at(body, 16).to_u64(), FUSE_BUFFER)
+    if h >= m.handles.len() || !m.handles[h].used { fail Refused { code: EINVAL } }
+    while at < m.handles[h].entries.len() + 2 {
+        let name: Vec<u8> = if at == 0 { b".".to_vec() } else if at == 1 { b"..".to_vec() } else { m.handles[h].entries[at - 2].name.clone() }
+        let size: u64 = (if plus { 128 } else { 0 }) + (24 + name.len() + 7) / 8 * 8
+        if out.len() + size > room { return }
+        let from: u64 = out.len()
+        let ino: u64 = node
+        if at < 2 { if plus { out.push_bytes([0u8; 128]) } } else {
+            let c = m.handles[h].entries[at - 2].cid.copy_of()
+            if plus {
+                // A child that is missing or damaged shows up without details, and says so when opened.
+                let fine: bool = try { m.push_entry_out(store, node, name, c, mut out)?; true } catch { _ => false }
+                if !fine {
+                    out.truncate(from)
+                    out.push_bytes([0u8; 128])
+                    ino = std.u64.MAX
+                } else { ino = u64_at(out, from) }
+            } else { ino = std.u64.MAX }
+        }
+        at += 1
+        out.push_u64_le(ino)
+        out.push_u64_le(at)
+        out.push_u32_le(name.len().to_u32())
+        // The type is unknown without a look at the entry, and "unknown" is an answer.
+        out.push_u32_le(if at <= 2 { 4u32 } else { 0u32 })
+        out.push_bytes(name)
+        while out.len() < from + size { out.push_byte(0u8) }
+    }
+}
+
+/// Appends up to `len` bytes of a file from `at` on.
+priv fn Mount.read(mut m: Mount, store: Store, i: u64, at: u64, len: u64, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { NotHere, Corrupt, RepoError, std.sys.IoError } {
+    let size: u64 = m.nodes[i].size
+    if at >= size { return }
+    let to: u64 = at + std.num.min<u64>(std.num.min<u64>(len, FUSE_BUFFER), size - at)
+    let c = m.nodes[i].cid.copy_of()
+    if c.codec != RAW && c.codec != DAG_PB {
+        let whole = store.need(c)?
+        out.push_bytes(whole.view_range(at, to))
+        return
+    }
+    let r = FileReader.new(c, at, to)
+    while r.next(store)? is .Some(p) {
+        match p {
+            .Bytes(b) => out.push_bytes(b),
+            .Block { digest, place, skip, take } => {
+                let k: u64 = m.cached(store, digest, place)?
+                out.push_bytes(m.cache[k].bytes.view_range(skip, skip + take))
+            },
+        }
+    }
+}
+
+/// Where a checked block is in the cache, after getting it there if necessary.
+priv fn Mount.cached(mut m: Mount, store: Store, d: Digest, p: Place) -> u64 needs { std.sys.Fs } fails { RepoError, std.sys.IoError } {
+    m.clock += 1
+    let oldest: u64 = 0
+    for k in 0..m.cache.len() {
+        if m.cache[k].digest == d {
+            m.cache[k].last = m.clock
+            return k
+        }
+        if m.cache[k].last < m.cache[oldest].last { oldest = k }
+    }
+    if m.cache.len() < CACHED {
+        oldest = m.cache.len()
+        m.cache.push(Cached { digest: d, bytes: std.bytes.Bytes.new(), last: 0 })
+    }
+    // Nothing unchecked may stay behind if this fails.
+    m.cache[oldest].digest = Digest { raw: [0u8; 32] }
+    m.cache[oldest].last = 0
+    m.cache[oldest].bytes.clear()
+    store.read_place(p, mut m.cache[oldest].bytes)?
+    store.check(p, d, m.cache[oldest].bytes)?
+    m.cache[oldest].digest = d
+    m.cache[oldest].last = m.clock
+    oldest
+}

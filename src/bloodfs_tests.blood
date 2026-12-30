@@ -1,0 +1,49 @@
+namespace bloodipfs
+
+priv fn request(op: u32, node: u64, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le((40 + body.len).to_u32())
+    b.push_u32_le(op)
+    b.push_u64_le(77)
+    b.push_u64_le(node)
+    b.push_bytes([0u8; 16])
+    b.push_bytes(body)
+    b
+}
+
+test "the kernel may ask for anything" (seed: u64) {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bipfs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("repo")?
+        init_repo(dir)?
+        let store = Store.open(dir)?
+        defer store.close()
+        let leaf = Cid.of(RAW, digest_of(b"hello"))
+        let folder = encode_node([Link { cid: leaf.copy_of(), name: b"a".to_vec(), size: 5 }], folder_data())
+        let top = Cid.of(DAG_PB, digest_of(folder))
+        store.lock()?
+        let _ = store.put(digest_of(b"hello"), b"hello")?
+        let _ = store.put(digest_of(folder), folder)?
+        store.commit()?
+        store.unlock()?
+        let m = Mount.new(.Some(top.copy_of()), 1u32, 1u32)?
+        // LOOKUP of "a", then READ.
+        let found = m.answer(store, request(1u32, 1, b"a\0"))
+        assert found.len() == 16 + 128 && u64_at(found, 8) == 77 && u64_at(found, 16) == 2 && u64_at(found, 16 + 48) == 5
+        let read = std.bytes.Bytes.new()
+        read.push_u64_le(0)
+        read.push_u64_le(1)
+        read.push_u32_le(100u32)
+        assert std.bytes.eq(m.answer(store, request(15u32, 2, read)).view_of()[16..], b"ello")
+        // Noise in every shape: an answer has the right length, or there is none.
+        let r = std.rand.seeded(seed)
+        for _ in 0..3_000 {
+            let body: Vec<u8> = []
+            for _ in 0..r.below(80) { body.push(if r.below(3) == 0 { (r.next() & 255).to_u8() } else { (r.next() & 3).to_u8() }) }
+            let out = m.answer(store, request(r.below(52).to_u32(), if r.below(9) == 0 { r.next() } else { r.below(6) }, body))
+            assert out.len() == 0 || (out.len() >= 16 && u32_at(out, 0).to_u64() == out.len())
+        }
+        for n in 0..60 { assert m.answer(store, request(1u32, 1, b"a\0").view_of()[0..std.num.min<u64>(n, 41)]).len() == 0 }
+    }
+}

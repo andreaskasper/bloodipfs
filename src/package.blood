@@ -3,7 +3,10 @@ Package {
     entry: "bloodipfs.main"
     version: "0.2.0"
     toolchain: "0.0.28"
-    ffi: Ffi { symbols: ["accept4"] }
+    ffi: Ffi {
+        symbols: ["accept4", "bipfs_fuse_mount", "bipfs_fuse_unmount", "bipfs_uid", "bipfs_gid"]
+        linux: Link { c_sources: ["fuse_mount.c"] }
+    }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
