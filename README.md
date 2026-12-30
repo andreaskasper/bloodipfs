@@ -171,6 +171,8 @@ environment variables for `serve`, `fetch` and `announce`, all optional.
 - **The gateway specifications:** IPFS' own conformance suite passes for the
   trustless gateway (blocks and CARs) and for raw blocks, ranges and files by
   path. One test is left out, which wants the wording of Kubo's folder page.
+- **The public network:** CI fetches a CID through routers and gateways, and a
+  second time from a public peer over Bitswap alone.
 - **IPNI:** advertisements are read by the official Go library in the tests.
 
 ## What it does not do
