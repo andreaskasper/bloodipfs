@@ -26,7 +26,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: The tag and the program agree on the version
-        run: grep -q "VERSION: str = \"${GITHUB_REF_NAME#v}\"" src/main.blood
+        run: |
+          grep -q "VERSION: str = \"${GITHUB_REF_NAME#v}\"" src/main.blood
       - name: Build
         run: |
           git clone -q --depth 1 --branch "v$BLOOD_VERSION" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
