@@ -117,6 +117,11 @@ priv fn PeerLink.exchange(mut l: PeerLink, id: Identity, store: Store, until: u6
     }
 }
 
+/// Keeps the connection alive for a moment without asking for anything.
+pub fn PeerLink.idle(mut l: PeerLink, id: Identity, store: Store) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Corrupt } {
+    l.exchange(id, store, std.sys.Clock.now() + 5_000_000)?
+}
+
 /// Asks for all of `cids` and returns what came, checked, with its place in the list. The peer may
 /// think for a while, but not without delivering anything.
 pub fn PeerLink.ask(mut l: PeerLink, id: Identity, store: Store, cids: [Cid]) -> Vec<(u64, Vec<u8>)>

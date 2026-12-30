@@ -379,7 +379,7 @@ pub fn cmd_stat(store: Store) needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 }
 
 pub fn cmd_fetch(mut store: Store, args: [str], move from: Sources, names: NameSources, id: Identity)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, Usage } {
     let rest: Vec<str> = []
     let i: u64 = 0

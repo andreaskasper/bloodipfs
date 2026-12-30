@@ -148,7 +148,8 @@ priv fn complain(s: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(
 pub fn main() -> u8 {
     // Plain HTTP and private addresses are for gateways the user names. What strangers suggest is
     // filtered in `http_base`.
-    let web = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    // Room for all connections `fetch` uses at once. A new one costs a handshake.
+    let web = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 32, max_idle_total: 256 }
     provide {
         std.sys.Host, std.os.Libc, NodeSys, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Reactor(web),
     } {
