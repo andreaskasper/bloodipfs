@@ -10,6 +10,7 @@ pub struct Sources {
     pub routers: Vec<str>,
     /// Peers to ask first.
     pub peers: Vec<PeerAddress>,
+    pub dht: DhtOptions,
 }
 
 /// How many blocks may be on their way or waiting for a source.
@@ -24,6 +25,8 @@ priv const PATIENCE: u64 = 4
 priv const ROUNDS: u64 = 3
 /// After this time a block is asked for a second time, if somebody has nothing better to do.
 priv const SLOW_NS: u64 = 3_000_000_000
+/// The same while there is hardly anything to do, like at the start, when one block holds up the rest.
+priv const IMPATIENT_NS: u64 = 300_000_000
 /// New blocks between two commits.
 priv const FLUSH_BYTES: u64 = 33_554_432
 priv const FLUSH_BLOCKS: u64 = 512
@@ -72,8 +75,9 @@ priv fn Board.take(mut b: Board, i: u64, most: u64, now: u64) -> Option<Vec<Cid>
     }
     b.waiting = move left
     if out.is_empty() {
+        let wait: u64 = if b.flying.len() <= 2 { IMPATIENT_NS } else { SLOW_NS }
         for k in 0..b.flying.len() {
-            if ((b.flying[k].tried | b.flying[k].by) >> i) & 1 == 0 && b.flying[k].copies < 2 && now > b.flying[k].since + SLOW_NS {
+            if ((b.flying[k].tried | b.flying[k].by) >> i) & 1 == 0 && b.flying[k].copies < 2 && now > b.flying[k].since + wait {
                 b.flying[k].copies += 1
                 b.flying[k].since = now
                 b.flying[k].by |= 1 << i
@@ -409,6 +413,14 @@ priv fn one_pass(mut store: Store, view: Store, id: Identity, root: Cid, sources
     trouble
 }
 
+priv fn add_peers(mut sources: Vec<Origin>, more: Vec<PeerAddress>) {
+    for p in more {
+        let known: bool = false
+        for s in sources { if s.peer is .Some(q) { if q.id == p.id { known = true } } }
+        if !known && sources.len() < 60 { sources.push(Origin { base: "", peer: .Some(p.copy_of()) }) }
+    }
+}
+
 /// Brings `root` and everything below it into the repository and pins it. What is here already is
 /// not asked for again, so an interrupted fetch goes on where it stopped.
 pub fn fetch_dag(mut store: Store, id: Identity, root: Cid, name: str, from: Sources, say: |u64, u64| -> ())
@@ -419,6 +431,11 @@ pub fn fetch_dag(mut store: Store, id: Identity, root: Cid, name: str, from: Sou
     for b in known.web { sources.push(Origin { base: b.clone(), peer: .None }) }
     for p in known.peers { sources.push(Origin { base: "", peer: .Some(p.copy_of()) }) }
     for g in from.gateways { if sources.len() < 60 && !sources.any({ s => s.base == g }) { sources.push(Origin { base: g.clone(), peer: .None }) } }
+    let ask_dht: bool = !(from.dht.mode is .Off)
+    if ask_dht && (from.dht.mode is .On || known.web.len() + known.peers.len() + from.peers.len() == 0) {
+        ask_dht = false
+        add_peers(mut sources, dht_providers(store, from.dht, id, root)?)
+    }
     let count: (u64, u64) = (0, 0)
     // Workers answer peers who ask back, and cannot watch the store that is being written.
     let view = Store.open(store.dir)?
@@ -426,7 +443,16 @@ pub fn fetch_dag(mut store: Store, id: Identity, root: Cid, name: str, from: Sou
     // A clean-up in another process may take blocks away again before they are pinned.
     for _ in 0..3 {
         let trouble = one_pass(mut store, view, id, root, sources, mut count, say)
-        if trouble is .Some(what) { fail RepoError { what: what.clone() } }
+        if trouble is .Some(what) {
+            // The last resort, unless it was asked already.
+            let before: u64 = sources.len()
+            if ask_dht {
+                ask_dht = false
+                add_peers(mut sources, dht_providers(store, from.dht, id, root)?)
+            }
+            if sources.len() == before { fail RepoError { what: what.clone() } }
+            continue
+        }
         store.lock()?
         let marked = new_seen()?
         let whole: bool = try { mark(store, root, mut marked)?; true } catch { NotHere { .. } => false, _ => ? }

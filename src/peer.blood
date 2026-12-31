@@ -17,16 +17,20 @@ priv const WINDOW: u64 = 262_144
 priv const MAX_STREAMS: u64 = 256
 /// The largest Bitswap message anybody sends.
 priv const MAX_MESSAGE: u64 = 4_194_304
+/// The largest answer to a call.
+priv const MAX_REPLY: u64 = 262_144
 priv const MAX_QUEUE: u64 = 16_384
 /// How much may wait for the socket before no more blocks are read.
 priv const BACKLOG: u64 = 1_048_576
 
 @derive(Copy, Eq)
-priv enum Speaks { Unknown, Identify, Ping, Bitswap, Ignored }
+priv enum Speaks { Unknown, Identify, Ping, Bitswap, Ignored, Call }
 
 priv struct Stream {
     id: u32,
     ours: bool,
+    /// What this node asked for when it opened the stream.
+    proto: str,
     speaks: Speaks,
     rx: std.bytes.Bytes,
     /// Waits for the other side's window.
@@ -72,13 +76,15 @@ pub struct Peer {
     priv due: std.VecDeque<Due>,
     /// Blocks this node asked for.
     pub arrived: Vec<Arrival>,
+    /// Answers to `call`.
+    pub replies: Vec<Vec<u8>>,
 }
 
 pub fn Peer.new(dialer: bool) -> Peer needs { std.sys.Random } fails { std.os.Errno } {
     let p = Peer {
         dialer, phase: .Greeting, greeted: false, hs: Handshake.new(dialer)?, send: .None, recv: .None, wire: std.bytes.Bytes.new(),
         inner: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), streams: [], next_id: if dialer { 1u32 } else { 2u32 }, talk: .None,
-        due: std.VecDeque.new(), arrived: [],
+        due: std.VecDeque.new(), arrived: [], replies: [],
     }
     if dialer {
         push_line(mut p.out, MSS)
@@ -265,7 +271,7 @@ priv fn Peer.demux(mut p: Peer, id: Identity, store: Store, mut n: PeerCounters)
             if flags & 1u16 != 0u16 && theirs {
                 if p.streams.len() >= MAX_STREAMS { p.frame(1, 8, sid, 0, b"")? } else {
                     p.streams.push(Stream {
-                        id: sid, ours: false, speaks: .Unknown, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), window: WINDOW, eaten: 0, finish: false,
+                        id: sid, ours: false, proto: "", speaks: .Unknown, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), window: WINDOW, eaten: 0, finish: false,
                         finished: false, greeted: false, over: false,
                     })
                     p.frame(1, 2, sid, 0, b"")?
@@ -331,9 +337,9 @@ priv fn Peer.converse(mut p: Peer, k: u64, id: Identity, store: Store, mut n: Pe
             continue
         }
         if p.streams[k].ours {
-            // The only streams this node opens are for Bitswap, and it has said so already.
-            if line != BITSWAP { fail Corrupt { what: "peer, it does not speak Bitswap 1.2" } }
-            p.streams[k].speaks = .Ignored
+            // This node has already said what it wants to speak.
+            if line != p.streams[k].proto { fail Corrupt { what: "peer, it does not speak ${p.streams[k].proto}" } }
+            p.streams[k].speaks = if line == BITSWAP { .Ignored } else { .Call }
             continue
         }
         let speaks: Speaks = match line { "/ipfs/id/1.0.0" => .Identify, "/ipfs/ping/1.0.0" => .Ping, "/ipfs/bitswap/1.2.0" => .Bitswap, _ => .Unknown }
@@ -355,6 +361,21 @@ priv fn Peer.converse(mut p: Peer, k: u64, id: Identity, store: Store, mut n: Pe
             echo.push_bytes(p.streams[k].rx.view_range(0, whole))
             p.streams[k].rx.consume(whole)
             p.streams[k].tx.push_bytes(echo)
+        },
+        .Call => {
+            // One answer with its length in front.
+            let b: [u8] = p.streams[k].rx.view_of()
+            let ends: Option<u64> = b[0..std.num.min<u64>(b.len, 10)].find_index({ x => x < 128u8 })
+            if ends is .Some(_) {
+                let at: u64 = 0
+                let len = read_varint(b, mut at)?
+                if len > MAX_REPLY { fail Corrupt { what: "answer, it is too long" } }
+                if b.len - at >= len {
+                    p.replies.push(b[at..at + len].to_vec())
+                    p.streams[k].rx.clear()
+                    p.streams[k].finish = true
+                }
+            } else if b.len >= 10 { fail Corrupt { what: "answer" } }
         },
         .Bitswap => {
             loop {
@@ -475,12 +496,36 @@ priv fn Peer.talk_stream(mut p: Peer) -> u64 fails { Corrupt } {
     push_line(mut tx, MSS)
     push_line(mut tx, BITSWAP)
     p.streams.push(Stream {
-        id: sid, ours: true, speaks: .Unknown, rx: std.bytes.Bytes.new(), tx: move tx, window: WINDOW, eaten: 0, finish: false, finished: false, greeted: false, over: false,
+        id: sid, ours: true, proto: BITSWAP, speaks: .Unknown, rx: std.bytes.Bytes.new(), tx: move tx, window: WINDOW, eaten: 0, finish: false, finished: false, greeted: false, over: false,
     })
     p.talk = .Some(sid)
     p.frame(1, 1, sid, 0, b"")?
     p.streams.len() - 1
 }
+
+/// Opens a stream for one message in another protocol. An answer turns up in `replies`; if none is
+/// expected, the stream ends with the message.
+pub fn Peer.call(mut p: Peer, proto: str, message: [u8], answer: bool) fails { Corrupt } {
+    let sid: u32 = p.next_id
+    p.next_id = sid + 2u32
+    let tx = std.bytes.Bytes.new()
+    push_line(mut tx, MSS)
+    push_line(mut tx, proto)
+    push_varint(mut tx, message.len)
+    tx.push_bytes(message)
+    p.streams.push(Stream {
+        id: sid, ours: true, proto: proto.clone(), speaks: .Unknown, rx: std.bytes.Bytes.new(), tx: move tx, window: WINDOW, eaten: 0, finish: !answer, finished: false, greeted: false,
+        over: false,
+    })
+    p.frame(1, 1, sid, 0, b"")?
+    p.drain(p.streams.len() - 1)?
+}
+
+/// Whether every stream of ours is through: the other side agreed to the protocol, and all is out.
+pub fn Peer.is_quiet(p: Peer) -> bool { p.out.len() == 0 && !p.streams.any({ s => s.ours && (s.speaks is .Unknown || s.tx.len() > 0) }) }
+
+/// The public key the other side proved.
+pub fn Peer.remote_key(p: Peer) -> Vec<u8> { p.hs.remote_key.clone() }
 
 /// Whether there is an answer to work on and room for it.
 pub fn Peer.has_work(p: Peer) -> bool { p.phase is .Open && p.due.len() > 0 && p.backlog() < BACKLOG }

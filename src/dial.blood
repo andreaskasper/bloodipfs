@@ -27,6 +27,12 @@ pub fn parse_peer(addr: str, id: str) -> Option<PeerAddress> {
     .Some(PeerAddress { host: p[2].clone(), port: port.to_u16(), id: who })
 }
 
+/// The usual text form, which `--peer` takes.
+pub fn PeerAddress.text(a: PeerAddress) -> str {
+    let kind: str = if (try std.sys.Ipv4Addr.parse(a.host)).is_ok() { "ip4" } else if (try std.sys.Ipv6Addr.parse(a.host)).is_ok() { "ip6" } else { "dns" }
+    "/$kind/${a.host}/tcp/${a.port}/p2p/${a.id}"
+}
+
 /// Whether a stranger may name this address. Names are checked again once they are looked up.
 pub fn PeerAddress.is_public(a: PeerAddress) -> bool {
     let ip = std.sys.IpAddr.parse(a.host) catch { _ => return a.host.contains(".") && !a.host.ends_with(".local") }

@@ -17,16 +17,16 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     match cmd {
         "help" | "--help" | "-h" => { std.sys.Stdio.write_out(HELP)?; return 0 },
         "version" | "--version" => { std.sys.Stdio.write_out("bloodipfs $VERSION\n")?; return 0 },
-        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" | "resolve" | "publish" | "key" | "mount" => {},
+        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" | "resolve" | "find" | "publish" | "key" | "mount" => {},
         _ => fail Usage { what: "unknown command $cmd" },
     }
     if cmd == "resolve" {
-        cmd_resolve(rest, name_sources())?
+        cmd_resolve(rest, name_sources()?)?
         return 0
     }
     let dir = repo_dir()?
     // Reading from a repository that is not there is an error, writing to it creates it.
-    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "id" || cmd == "key" { init_repo(dir)? }
+    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "find" || cmd == "id" || cmd == "key" { init_repo(dir)? }
     let store = Store.open(dir)?
     defer store.close()
     match cmd {
@@ -39,11 +39,18 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         "car" => cmd_car(mut store, rest)?,
         "stat" => cmd_stat(store)?,
         "verify" => { if !cmd_verify(mut store, rest)? { return 1 } },
-        "serve" => cmd_serve(mut store, name_sources())?,
-        "fetch" => cmd_fetch(mut store, rest, sources(), name_sources(), load_identity(dir)?)?,
-        "publish" => cmd_publish(mut store, rest, name_sources())?,
+        "serve" => cmd_serve(mut store, name_sources()?)?,
+        "fetch" => cmd_fetch(mut store, rest, sources()?, name_sources()?, load_identity(dir)?)?,
+        "publish" => cmd_publish(mut store, rest, name_sources()?)?,
         "key" => cmd_key(store, rest)?,
         "mount" => cmd_mount(mut store, rest)?,
+        "find" => cmd_find(store, rest, sources()?, load_identity(dir)?)?,
+        "announce" if rest.contains("--dht") => {
+            rest.retain({ x => x != "--dht" })
+            let id = load_identity(dir)?
+            id.addresses = public_swarm()?
+            cmd_announce_dht(mut store, rest, id, dht_options()?)?
+        },
         "announce" => cmd_announce(mut store, rest, load_identity(dir)?, setting("BIPFS_PUBLIC_URL", ""), urls("BIPFS_INDEXERS", "https://cid.contact"))?,
         "id" => std.sys.Stdio.write_out("${load_identity(dir)?.peer_id()}\n")?,
         "gc" => {
@@ -96,7 +103,7 @@ priv fn helper_loop(number: u64, common: Shared, options: NodeOptions, dir: str,
 }
 
 priv fn cmd_serve(mut store: Store, names: NameSources)
-    needs { http.Client, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks }
+    needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, RepoError, Usage } {
     let .Some(max) = parse_decimal(setting("BIPFS_MAX_CONNECTIONS", "1000")) else { fail Usage { what: "BIPFS_MAX_CONNECTIONS must be a number" } }
     let .Some(peers) = parse_decimal(setting("BIPFS_MAX_PEERS", "256")) else { fail Usage { what: "BIPFS_MAX_PEERS must be a number" } }
@@ -111,11 +118,7 @@ priv fn cmd_serve(mut store: Store, names: NameSources)
         max_peers: peers, threads,
     }
     let id = load_identity(store.dir)?
-    for a in setting("BIPFS_PUBLIC_SWARM", "").split(",") {
-        if a.trim().is_empty() { continue }
-        let .Some(raw) = encode_multiaddr(a.trim()) else { fail Usage { what: "BIPFS_PUBLIC_SWARM must hold addresses like /ip4/1.2.3.4/tcp/4001" } }
-        id.addresses.push(raw)
-    }
+    id.addresses = public_swarm()?
     // Without a setting, the address this node listens on is the best guess, unless it means "all".
     if id.addresses.len() == 0 && options.swarm is .Some(a) {
         let ip: str = a.ip().text()
@@ -142,6 +145,8 @@ priv fn cmd_serve(mut store: Store, names: NameSources)
     }
     let dir: str = store.dir.clone()
     let own = load_identity(dir)?
+    // Only what the owner calls public is told to strangers.
+    own.addresses = public_swarm()?
     let now: u64 = std.sys.Clock.now() / 1_000_000_000
     let tallies: Vec<Tally> = []
     for _ in 0..threads { tallies.push(Tally { gateway: Counters {}, peers: PeerCounters {} }) }
@@ -153,12 +158,12 @@ priv fn cmd_serve(mut store: Store, names: NameSources)
 
 /// Everything a node does at the same time: event loops, the API, and renewing names.
 priv fn run_node(mut store: Store, common: Shared, options: NodeOptions, move id: Identity, own: Identity, names: NameSources, api: i32, signals: std.sys.SignalWatcher, now: u64) -> Option<str>
-    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks } {
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks } {
     let dir: str = store.dir.clone()
     scope {
         // The API waits for slow clients and disks. The gateway should not.
         let a = fork { if api >= 0 { serve_api(dir, api, own) } }
-        let r = fork { renew_names(dir, names) }
+        let r = fork { renew(dir, names, own) }
         let h = fork { std.tasks.for_n_unordered(common.loops - 1, 64, { i => helper_loop(i + 1, common, options, dir, now) }) }
         let out = try_serve(mut store, 0, common, options, move id, { => (try std.sys.Signals.try_recv(signals)) is .Ok(s) && s is .Some(_) }, now)
         common.stop.store(true, .Release)
@@ -180,12 +185,29 @@ priv fn urls(name: str, fallback: str) -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-priv fn sources() -> Sources needs { std.sys.Env } {
-    Sources { gateways: urls("BIPFS_GATEWAYS", "https://trustless-gateway.link"), routers: urls("BIPFS_ROUTERS", "https://delegated-ipfs.dev"), peers: [] }
+/// How to use the DHT.
+priv fn dht_options() -> DhtOptions needs { std.sys.Env } fails { Usage } {
+    let mode: DhtUse = match setting("BIPFS_DHT", "auto") { "auto" => .Auto, "on" => .On, "off" => .Off, _ => fail Usage { what: "BIPFS_DHT must be auto, on or off" } }
+    DhtOptions { mode, bootstrap: setting("BIPFS_BOOTSTRAP", BOOTSTRAP).split(",").map({ b => b.trim() }), lan: setting("BIPFS_DHT_LAN", "0") == "1" }
 }
 
-priv fn name_sources() -> NameSources needs { std.sys.Env } {
-    NameSources { dns: urls("BIPFS_DNS", "https://cloudflare-dns.com/dns-query"), routers: urls("BIPFS_ROUTERS", "https://delegated-ipfs.dev") }
+/// The addresses in `BIPFS_PUBLIC_SWARM`.
+priv fn public_swarm() -> Vec<Vec<u8>> needs { std.sys.Env } fails { Usage } {
+    let out: Vec<Vec<u8>> = []
+    for a in setting("BIPFS_PUBLIC_SWARM", "").split(",") {
+        if a.trim().is_empty() { continue }
+        let .Some(raw) = encode_multiaddr(a.trim()) else { fail Usage { what: "BIPFS_PUBLIC_SWARM must hold addresses like /ip4/1.2.3.4/tcp/4001" } }
+        out.push(raw)
+    }
+    out
+}
+
+priv fn sources() -> Sources needs { std.sys.Env } fails { Usage } {
+    Sources { gateways: urls("BIPFS_GATEWAYS", "https://trustless-gateway.link"), routers: urls("BIPFS_ROUTERS", "https://delegated-ipfs.dev"), peers: [], dht: dht_options()? }
+}
+
+priv fn name_sources() -> NameSources needs { std.sys.Env } fails { Usage } {
+    NameSources { dns: urls("BIPFS_DNS", "https://cloudflare-dns.com/dns-query"), routers: urls("BIPFS_ROUTERS", "https://delegated-ipfs.dev"), dht: dht_options()?, dir: repo_dir()? }
 }
 
 priv fn complain(s: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bloodipfs: $s"); 1 }

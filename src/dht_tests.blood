@@ -1,0 +1,51 @@
+namespace bloodipfs
+
+priv const ID: str = "0024080112200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+
+priv fn sample() -> Vec<u8> {
+    let peer = std.bytes.Bytes.new()
+    push_field(mut peer, 0x0au8, std.enc.hex_decode_vec(ID) ?? [])
+    push_field(mut peer, 0x12u8, b"\x04\x01\x02\x03\x04\x06\x0f\xa1")
+    push_field(mut peer, 0x12u8, b"\x04\x01\x02\x03\x04\x91\x02\x0f\xa1\xcc\x03")
+    let rec = std.bytes.Bytes.new()
+    push_field(mut rec, 0x0au8, b"key")
+    push_field(mut rec, 0x12u8, b"value")
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(b"\x08\x03")
+    push_field(mut m, 0x1au8, rec)
+    push_field(mut m, 0x42u8, peer)
+    push_field(mut m, 0x4au8, peer)
+    push_field(mut m, 0x4au8, b"\x0a\x03abc")
+    m.view_of().to_vec()
+}
+
+test "answers from the DHT are taken apart" {
+    let r = read_dht(sample())?
+    assert r.closer.len() == 1
+    // The one whose ID is no ID is left out.
+    assert r.providers.len() == 1
+    assert r.value is .Some(v) && v == b"value"
+    let a = tcp_addresses(r.closer[0].1)
+    assert a.len() == 1
+    assert a[0].text() == "1.2.3.4:4001"
+}
+
+test "broken answers from the DHT are refused or read, never more" {
+    let good = sample()
+    for cut in 0..good.len() { let _ = try read_dht(good.view_of()[0..cut]) }
+    for i in 0..good.len() {
+        for v in [0u8, 1u8, 0x7fu8, 0x80u8, 0xffu8] {
+            let bad = good.clone()
+            bad[i] = v
+            if (try read_dht(bad)) is .Ok(r) { for p in r.closer { let _ = tcp_addresses(p.1) } }
+        }
+    }
+}
+
+test "only plain TCP addresses are dialled" {
+    let six: Vec<u8> = b"\x29\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x06\x0f\xa1".to_vec()
+    assert tcp_addresses([six.clone()]).len() == 1
+    // A web socket, a circuit through somebody else, port 0, and nothing at all.
+    six.push_bytes(b"\xdd\x03")
+    assert tcp_addresses([move six, b"\x04\x01\x02\x03\x04\x06\x0f\xa1\xa2\x02".to_vec(), b"\x04\x01\x02\x03\x04\x06\x00\x00".to_vec(), []]).len() == 0
+}

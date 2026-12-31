@@ -1,0 +1,579 @@
+/// The DHT, IPFS' phone book without an owner: thousands of nodes that each know a part of who has
+/// what. This node only asks and writes, like a guest. It never answers questions, so it needs no
+/// open connections in between.
+///
+/// Everything runs on one thread with one poller, because most of the work is waiting.
+namespace bloodipfs
+
+/// How many nodes keep an entry.
+priv const K: u64 = 20
+/// Connections at the same time while searching. Many addresses are dead, so more than usual.
+priv const WIDE: u64 = 24
+priv const CONNECT_NS: u64 = 3_000_000_000
+priv const CALL_NS: u64 = 8_000_000_000
+priv const SEARCH_NS: u64 = 60_000_000_000
+/// After the first provider, others get this long to turn up.
+priv const LINGER_NS: u64 = 1_500_000_000
+/// Enough people who have something.
+priv const PROVIDERS: u64 = 8
+/// Known nodes to keep, in memory and on disk.
+priv const POOL: u64 = 2_000
+priv const KEPT: u64 = 300
+/// The network forgets who has what after two days.
+pub const PROVIDE_S: u64 = 20 * 3_600
+
+/// Where the search starts when this node knows nobody: machines run by the makers of IPFS.
+pub const BOOTSTRAP: str = "/dns4/sing-1.bootstrap.ipni.io/tcp/4001/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt,/dns4/lith-1.bootstrap.ipni.io/tcp/4001/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb,/dns4/chic-1.bootstrap.ipni.io/tcp/4001/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa,/ip4/40.160.9.115/tcp/4001/p2p/12D3KooWKnDdG3iXw9eTFijk3EWSunZcFi54Zka4wmtqtt6rPxc8,/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ"
+
+@derive(Copy, Eq)
+pub enum DhtUse { Off, Auto, On }
+
+pub struct DhtOptions {
+    pub mode: DhtUse,
+    pub bootstrap: Vec<str>,
+    /// A network of its own: private addresses count, and Kubo's protocol for local networks.
+    pub lan: bool,
+}
+
+priv struct Contact { id: Vec<u8>, addrs: Vec<std.sys.SocketAddr> }
+
+@derive(Copy, Eq)
+priv enum State { New, Asked, Answered, Gone }
+
+/// Somebody on the way to a key, nearest first.
+priv struct Candidate { who: u64, dist: [u8; 32], state: State }
+
+priv struct Talk { fd: i32, gen: u32, peer: Peer, who: u64, connecting: bool, called: bool, busy: bool, until: u64, writing: bool, open: bool }
+
+/// What a search is about.
+@derive(Copy, Eq)
+pub enum Goal { Providers, Value, Closest }
+
+/// What it brought.
+pub struct Found { pub providers: Vec<PeerAddress>, pub homeless: Vec<Vec<u8>>, pub values: Vec<Vec<u8>>, pub asked: u64, pub nearest: Vec<u64> }
+
+/// This node's view of the network while a command runs.
+pub struct Dht {
+    dir: str,
+    lan: bool,
+    contacts: Vec<Contact>,
+    known: std.SecureMap<Vec<u8>, u64>,
+    poll: std.sys.Poller,
+    talks: Vec<Talk>,
+    boot: Vec<str>,
+    started: bool,
+}
+
+priv fn proto(d: Dht) -> str { if d.lan { "/ipfs/lan/kad/1.0.0" } else { "/ipfs/kad/1.0.0" } }
+
+pub fn Dht.open(dir: str, o: DhtOptions) -> Dht needs { std.sys.Fs, std.sys.Poll, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let d = Dht {
+        dir: dir.clone(), lan: o.lan, contacts: [], known: std.SecureMap.with_key(std.crypto.SipKey.random()?), poll: std.sys.Poll.open()?, talks: [],
+        boot: o.bootstrap.map({ b => b.clone() }), started: false,
+    }
+    // Acquaintances from last time. Without them, or if all are gone, the search starts at the bootstrap nodes.
+    if (try std.sys.Fs.read("$dir/dht/nodes")) is .Ok(raw) {
+        for line in std.text.from_utf8_lossy(raw).lines() {
+            let p = line.split(" ")
+            if p.len() != 2 { continue }
+            if (try std.sys.SocketAddr.parse(p[1])) is .Ok(a) { if radix_decode(std.bytes.of_str(p[0]), BASE58) is .Some(id) { if is_peer_id(id) { let _ = d.meet(id, [a]) } } }
+        }
+    }
+    d
+}
+
+pub fn Dht.close(mut d: Dht) needs { std.sys.Net, std.sys.Poll } {
+    for k in 0..d.talks.len() { if d.talks[k].open { d.hang_up(k) } }
+    std.sys.Poll.close(mut d.poll) ?? ()
+}
+
+priv fn is_peer_id(id: [u8]) -> bool { id.len >= 34 && id.len <= 44 && (id[0] == 0u8 || id[0] == 0x12u8) && id[1].to_u64() == id.len - 2 }
+
+/// The peer ID in an address, decoded.
+priv fn id_bytes(text: str) -> Option<Vec<u8>> {
+    let raw = radix_decode(std.bytes.of_str(text), BASE58)?
+    if is_peer_id(raw) { .Some(move raw) } else { .None }
+}
+
+/// Notes somebody, or new addresses of somebody known.
+priv fn Dht.meet(mut d: Dht, id: [u8], addrs: [std.sys.SocketAddr]) -> Option<u64> {
+    if d.known.get_cloned(id.to_vec()) is .Some(i) {
+        for a in addrs { if d.contacts[i].addrs.len() < 4 && !d.contacts[i].addrs.contains(a) { d.contacts[i].addrs.push(a) } }
+        return .Some(i)
+    }
+    if d.contacts.len() >= POOL { return .None }
+    let own: Vec<std.sys.SocketAddr> = []
+    for a in addrs { if own.len() < 4 { own.push(a) } }
+    let i: u64 = d.contacts.len()
+    d.contacts.push(Contact { id: id.to_vec(), addrs: move own })
+    d.known.insert(id.to_vec(), i)
+    .Some(i)
+}
+
+priv fn Dht.may_dial(d: Dht, a: std.sys.SocketAddr) -> bool { d.lan || !http.is_private(a.ip().text()) }
+
+/// The addresses among binary multiaddresses that are plain TCP and may be dialled. IPv4 first.
+pub fn tcp_addresses(raw: [Vec<u8>]) -> Vec<std.sys.SocketAddr> {
+    let four: Vec<std.sys.SocketAddr> = []
+    let six: Vec<std.sys.SocketAddr> = []
+    for m in raw {
+        let is_four: bool = m.len() >= 8 && m[0] == 4u8
+        let at: u64 = if is_four { 5 } else { 17 }
+        if m.len() < at + 3 || (!is_four && m[0] != 41u8) || m[at] != 6u8 { continue }
+        // Behind the port there may only be the peer ID again. Anything else is another transport.
+        if m.len() > at + 3 && !(m.len() > at + 5 && m[at + 3] == 0xa5u8 && m[at + 4] == 3u8) { continue }
+        let port: u16 = (m[at + 1].to_u16() << 8) | m[at + 2].to_u16()
+        if port == 0u16 { continue }
+        let ip: str = if is_four { "${m[1]}.${m[2]}.${m[3]}.${m[4]}" } else {
+            let t: str = ""
+            for i in 0u64..8 { t.push("${if i > 0 { ":" } else { "" }}${std.enc.hex_str(m[1 + i * 2..3 + i * 2])}") }
+            t
+        }
+        if (try std.sys.SocketAddr.parse_ip(ip, port)) is .Ok(a) { if is_four { four.push(a) } else { six.push(a) } }
+    }
+    for a in six { four.push(a) }
+    four
+}
+
+/// The parts of a peer in a DHT message: its ID and its addresses.
+priv fn read_peer(b: [u8]) -> (Vec<u8>, Vec<Vec<u8>>) fails { Corrupt } {
+    let id: Vec<u8> = []
+    let addrs: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < b.len {
+        let f = next_field(b, mut at)?
+        if f.num == 1 && f.is_bytes { id = b[f.from..f.to].to_vec() }
+        if f.num == 2 && f.is_bytes && addrs.len() < 32 { addrs.push(b[f.from..f.to].to_vec()) }
+    }
+    (move id, move addrs)
+}
+
+/// An answer, taken apart.
+pub struct DhtReply { pub closer: Vec<(Vec<u8>, Vec<Vec<u8>>)>, pub providers: Vec<(Vec<u8>, Vec<Vec<u8>>)>, pub value: Option<Vec<u8>> }
+
+pub fn read_dht(b: [u8]) -> DhtReply fails { Corrupt } {
+    let out = DhtReply { closer: [], providers: [], value: .None }
+    let at: u64 = 0
+    while at < b.len {
+        let f = next_field(b, mut at)?
+        if !f.is_bytes { continue }
+        let part: [u8] = b[f.from..f.to]
+        if f.num == 3 {
+            let i: u64 = 0
+            while i < part.len {
+                let e = next_field(part, mut i)?
+                if e.num == 2 && e.is_bytes { out.value = .Some(part[e.from..e.to].to_vec()) }
+            }
+        }
+        if (f.num == 8 && out.closer.len() < 40) || (f.num == 9 && out.providers.len() < 100) {
+            let p = read_peer(part)?
+            if !is_peer_id(p.0) { continue }
+            if f.num == 8 { out.closer.push(move p) } else { out.providers.push(move p) }
+        }
+    }
+    out
+}
+
+/// A question or an order. Kinds: 0 put a value, 1 get one, 2 add a provider, 3 get providers, 4 find
+/// a node.
+priv fn dht_message(kind: u8, key: [u8]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_byte(0x08u8)
+    m.push_byte(kind)
+    push_field(mut m, 0x12u8, key)
+    m
+}
+
+priv fn distance(target: [u8; 32], id: [u8]) -> [u8; 32] {
+    let h: [u8; 32] = std.crypto.sha256(id)
+    for i in 0u64..32 { h[i] = h[i] ^ target[i] }
+    h
+}
+
+/// Keeps `c` sorted by distance. Far ones fall off the end.
+priv fn insert_near(mut c: Vec<Candidate>, who: u64, dist: [u8; 32]) {
+    let at: u64 = 0
+    while at < c.len() {
+        if c[at].who == who { return }
+        if std.bytes.cmp(dist, c[at].dist) is .Less { break }
+        at += 1
+    }
+    // The same one cannot be further back: its distance would be the same.
+    if at >= 200 { return }
+    c.push(Candidate { who, dist, state: .New })
+    let i: u64 = c.len() - 1
+    while i > at {
+        c.swap(i, i - 1)
+        i -= 1
+    }
+    if c.len() > 200 { c.truncate(200) }
+}
+
+/// Looks up the bootstrap nodes and meets them.
+priv fn Dht.start(mut d: Dht) needs { http.HostLookup } {
+    d.started = true
+    for b in d.boot.map({ b => b.clone() }) {
+        let .Some(p) = parse_peer(b, "") else { continue }
+        let .Some(id) = id_bytes(p.id) else { continue }
+        let addrs: Vec<std.sys.SocketAddr> = []
+        if (try std.sys.SocketAddr.parse_ip(p.host, p.port)) is .Ok(a) { addrs.push(a) } else {
+            let hosts = http.HostLookup.resolve(p.host) catch { _ => continue }
+            for h in hosts { if (try std.sys.SocketAddr.parse_ip(h, p.port)) is .Ok(a) { addrs.push(a) } }
+        }
+        let _ = d.meet(id, addrs)
+    }
+}
+
+priv fn Dht.hang_up(mut d: Dht, k: u64) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut d.poll, d.talks[k].fd) ?? ()
+    close_raw(d.talks[k].fd)
+    d.talks[k].open = false
+    d.talks[k].peer.reset()
+    d.talks[k].peer.out = std.bytes.Bytes.new()
+}
+
+/// Starts a connection to a contact, or finds the one there is.
+priv fn Dht.dial(mut d: Dht, who: u64, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for k in 0..d.talks.len() { if d.talks[k].open && d.talks[k].who == who { return .Some(k) } }
+    while d.contacts[who].addrs.len() > 0 {
+        let a = d.contacts[who].addrs[0]
+        // Tried once. If it works, it comes back.
+        let rest: Vec<std.sys.SocketAddr> = d.contacts[who].addrs.slice(1, d.contacts[who].addrs.len())
+        d.contacts[who].addrs = move rest
+        if !d.may_dial(a) { continue }
+        let made = try std.sys.Net.connect_start(a)
+        let raw: i32 = match move made {
+            .Ok(s) => match move s { .Connected { fd } => std.os.into_raw(move fd), .InProgress { fd } => std.os.into_raw(move fd) },
+            .Err(_) => -1,
+        }
+        if raw < 0 { continue }
+        let p = try Peer.new(true)
+        let .Ok(peer) = p else { close_raw(raw); return .None }
+        let slot: u64 = d.talks.len()
+        for k in 0..d.talks.len() { if !d.talks[k].open { slot = k } }
+        let gen: u32 = if slot < d.talks.len() { d.talks[slot].gen + 1u32 } else { 0u32 }
+        let t = Talk { fd: raw, gen, peer: move peer, who, connecting: true, called: false, busy: false, until: now + CONNECT_NS, writing: true, open: true }
+        if slot < d.talks.len() { d.talks[slot] = move t } else { d.talks.push(move t) }
+        if (try std.sys.Poll.register(mut d.poll, raw, std.sys.Token { raw: (gen.to_u64() << 32) | slot }, std.sys.Interest.of(.Readable).with(.Writable))).is_err() {
+            d.hang_up(slot)
+            continue
+        }
+        d.contacts[who].addrs.push(a)
+        // The one that answers belongs in front.
+        let n: u64 = d.contacts[who].addrs.len()
+        let i: u64 = n - 1
+        while i > 0 {
+            d.contacts[who].addrs.swap(i, i - 1)
+            i -= 1
+        }
+        return .Some(slot)
+    }
+    .None
+}
+
+/// Moves bytes for one connection. A failure means that it is over.
+priv fn Dht.pump(mut d: Dht, k: u64, id: Identity, store: Store, now: u64, mut scratch: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Corrupt } {
+    if d.talks[k].connecting {
+        let ok: bool = lend(d.talks[k].fd) { fd => (try std.sys.Net.connect_finish(fd)).is_ok() }
+        if !ok { fail Corrupt { what: "connection" } }
+        d.talks[k].connecting = false
+        d.talks[k].until = now + CALL_NS
+    }
+    loop {
+        scratch.clear()
+        let r: Result<u64, std.sys.IoError> = lend(d.talks[k].fd) { fd => try std.sys.Net.recv_upto(fd, mut scratch, 65_536) }
+        match r {
+            .Ok(n) => {
+                if n == 0 { fail Corrupt { what: "connection" } }
+                let was: bool = d.talks[k].peer.is_open()
+                let counters = PeerCounters {}
+                d.talks[k].peer.feed(id, store, mut counters, scratch)?
+                if !was && d.talks[k].peer.is_open() && peer_id_of(d.talks[k].peer.remote_key()) != d.contacts[d.talks[k].who].id { fail Corrupt { what: "peer, it is somebody else" } }
+                if n < 65_536 { break }
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail Corrupt { what: "connection" } }
+                break
+            },
+        }
+    }
+    d.flush(k)?
+}
+
+priv fn Dht.flush(mut d: Dht, k: u64) needs { std.sys.Net, std.sys.Poll } fails { Corrupt } {
+    while d.talks[k].peer.out.len() > 0 {
+        let r: Result<u64, std.sys.IoError> = lend(d.talks[k].fd) { fd => try std.sys.Net.send_from(fd, d.talks[k].peer.out, 0) }
+        match r {
+            .Ok(n) => d.talks[k].peer.out.consume(n),
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail Corrupt { what: "connection" } }
+                break
+            },
+        }
+    }
+    let writing: bool = d.talks[k].peer.out.len() > 0
+    if writing != d.talks[k].writing {
+        d.talks[k].writing = writing
+        let interest = if writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let token = std.sys.Token { raw: (d.talks[k].gen.to_u64() << 32) | k }
+        std.sys.Poll.modify(mut d.poll, d.talks[k].fd, token, interest) catch { _ => fail Corrupt { what: "poller" } }
+    }
+}
+
+/// Walks towards `key`, asking everybody on the way. Ends when the nearest nodes have answered, or
+/// earlier if it has what it came for.
+pub fn Dht.search(mut d: Dht, id: Identity, store: Store, goal: Goal, key: [u8]) -> Found
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    let found = d.walk(id, store, goal, key)?
+    // Everybody from last time may be gone.
+    if found.asked == 0 && !d.started {
+        d.start()
+        return d.walk(id, store, goal, key)?
+    }
+    found
+}
+
+priv fn Dht.walk(mut d: Dht, id: Identity, store: Store, goal: Goal, key: [u8]) -> Found
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    if d.contacts.len() < K && !d.started { d.start() }
+    let target: [u8; 32] = std.crypto.sha256(key)
+    let near: Vec<Candidate> = []
+    for i in 0..d.contacts.len() { if d.contacts[i].addrs.len() > 0 { insert_near(mut near, i, distance(target, d.contacts[i].id)) } }
+    let question = dht_message(match goal { .Providers => 3u8, .Value => 1u8, .Closest => 4u8 }, key)
+    let out = Found { providers: [], homeless: [], values: [], asked: 0, nearest: [] }
+    let me: Vec<u8> = peer_id_of(public_key_pb(id.public))
+    let begun: u64 = std.sys.Clock.now()
+    let enough_at: u64 = std.u64.MAX
+    let scratch = std.bytes.Bytes.with_capacity(65_536)
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now > begun + SEARCH_NS || now > enough_at { break }
+        // The nearest ones that are not gone decide: once they have all answered, nobody knows more.
+        let busy: u64 = 0
+        for c in near { if c.state is .Asked { busy += 1 } }
+        let seen: u64 = 0
+        let settled: bool = true
+        let i: u64 = 0
+        while i < near.len() && seen < K {
+            if near[i].state is .Gone { i += 1; continue }
+            seen += 1
+            if !(near[i].state is .Answered) { settled = false }
+            if near[i].state is .New && busy < WIDE {
+                let who: u64 = near[i].who
+                let k = d.dial(who, now)
+                if k is .Some(t) {
+                    near[i].state = .Asked
+                    busy += 1
+                    d.talks[t].called = false
+                    d.talks[t].busy = true
+                    if d.talks[t].peer.is_open() { d.talks[t].until = now + CALL_NS }
+                } else {
+                    near[i].state = .Gone
+                    seen -= 1
+                }
+            }
+            i += 1
+        }
+        if settled { break }
+        // Whoever is connected gets the question.
+        for k in 0..d.talks.len() {
+            if d.talks[k].open && d.talks[k].busy && !d.talks[k].called && d.talks[k].peer.is_open() {
+                d.talks[k].called = true
+                let sent: bool = try { d.talks[k].peer.call(proto(d), question, true)?; d.flush(k)?; true } catch { _ => false }
+                if !sent { d.fail_talk(k, mut near) }
+            }
+        }
+        let _ = std.sys.Poll.wait(mut d.poll, mut ready, .Some(100_000_000))?
+        now = std.sys.Clock.now()
+        for ev in ready {
+            let k: u64 = ev.token.raw & 0xffff_ffff
+            if k >= d.talks.len() || !d.talks[k].open || d.talks[k].gen.to_u64() != ev.token.raw >> 32 { continue }
+            let ok: bool = try { d.pump(k, id, store, now, mut scratch)?; true } catch { _ => false }
+            if !ok {
+                d.fail_talk(k, mut near)
+                continue
+            }
+            if d.talks[k].peer.replies.len() == 0 { continue }
+            let raw: Vec<u8> = d.talks[k].peer.replies[0].clone()
+            d.talks[k].peer.replies = []
+            let r = try read_dht(raw)
+            let .Ok(reply) = r else { d.fail_talk(k, mut near); continue }
+            d.talks[k].busy = false
+            out.asked += 1
+            for n in 0..near.len() { if near[n].who == d.talks[k].who { near[n].state = .Answered } }
+            for c in reply.closer {
+                if c.0 == me { continue }
+                let addrs: Vec<std.sys.SocketAddr> = []
+                for a in tcp_addresses(c.1) { if d.may_dial(a) { addrs.push(a) } }
+                if addrs.len() == 0 { continue }
+                if d.meet(c.0, addrs) is .Some(w) { insert_near(mut near, w, distance(target, c.0)) }
+            }
+            if reply.value is .Some(v) {
+                out.values.push(v.clone())
+                // Several answers, so that an old record does not win by being first.
+                if out.values.len() >= 6 { enough_at = 0 }
+            }
+            for p in reply.providers {
+                if p.0 == me { continue }
+                let name: str = base58(p.0)
+                let usable: bool = false
+                for a in tcp_addresses(p.1) {
+                    if !d.may_dial(a) { continue }
+                    usable = true
+                    if !out.providers.any({ x => x.id == name }) { out.providers.push(PeerAddress { host: a.ip().text(), port: a.port(), id: name.clone(), trusted: d.lan }) }
+                }
+                if !usable && p.1.len() == 0 && out.homeless.len() < 16 && !out.homeless.contains(p.0) { out.homeless.push(p.0.clone()) }
+            }
+            if goal is .Providers && out.providers.len() > 0 && enough_at == std.u64.MAX { enough_at = now + LINGER_NS }
+            if out.providers.len() >= PROVIDERS { enough_at = 0 }
+        }
+        for k in 0..d.talks.len() { if d.talks[k].open && d.talks[k].busy && now > d.talks[k].until { d.fail_talk(k, mut near) } }
+        // Whoever has answered and is not among the nearest is of no more use for this search.
+        d.thin_out(near)
+    }
+    for c in near { if c.state is .Answered && out.nearest.len() < K { out.nearest.push(c.who) } }
+    for k in 0..d.talks.len() { if d.talks[k].open && (d.talks[k].busy || !out.nearest.contains(d.talks[k].who)) { d.hang_up(k) } }
+    out
+}
+
+/// Gives a connection up. Its owner may have another address.
+priv fn Dht.fail_talk(mut d: Dht, k: u64, mut near: Vec<Candidate>) needs { std.sys.Net, std.sys.Poll } {
+    let who: u64 = d.talks[k].who
+    let had: bool = d.talks[k].busy
+    // An address that never led anywhere goes; one that did may just be having a bad day.
+    if !d.talks[k].peer.is_open() && d.contacts[who].addrs.len() > 0 { d.contacts[who].addrs = d.contacts[who].addrs.slice(1, d.contacts[who].addrs.len()) }
+    let another: bool = !d.talks[k].peer.is_open() && d.contacts[who].addrs.len() > 0
+    d.hang_up(k)
+    if !had { return }
+    for n in 0..near.len() { if near[n].who == who && near[n].state is .Asked { near[n].state = if another { .New } else { .Gone } } }
+}
+
+priv fn Dht.thin_out(mut d: Dht, near: Vec<Candidate>) needs { std.sys.Net, std.sys.Poll } {
+    let keep: Vec<u64> = []
+    for c in near { if c.state is .Answered && keep.len() < K { keep.push(c.who) } }
+    for k in 0..d.talks.len() { if d.talks[k].open && !d.talks[k].busy && !keep.contains(d.talks[k].who) { d.hang_up(k) } }
+}
+
+/// Sends a message to the nodes a search ended at. Returns how many took it.
+priv fn Dht.tell(mut d: Dht, id: Identity, store: Store, to: [u64], message: [u8], answer: bool) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let done: u64 = 0
+    let now: u64 = std.sys.Clock.now()
+    let until: u64 = now + CALL_NS
+    for who in to {
+        if d.dial(who, now) is .Some(k) {
+            d.talks[k].busy = true
+            d.talks[k].called = false
+        }
+    }
+    let scratch = std.bytes.Bytes.with_capacity(65_536)
+    let ready: Vec<std.sys.PollEvent> = []
+    let none: Vec<Candidate> = []
+    loop {
+        let open: u64 = 0
+        for k in 0..d.talks.len() {
+            if !d.talks[k].open || !d.talks[k].busy { continue }
+            open += 1
+            if d.talks[k].called || !d.talks[k].peer.is_open() { continue }
+            d.talks[k].called = true
+            let sent: bool = try { d.talks[k].peer.call(proto(d), message, answer)?; d.flush(k)?; true } catch { _ => false }
+            if !sent { d.fail_talk(k, mut none) }
+        }
+        if open == 0 || std.sys.Clock.now() > until { break }
+        let _ = std.sys.Poll.wait(mut d.poll, mut ready, .Some(50_000_000))?
+        for ev in ready {
+            let k: u64 = ev.token.raw & 0xffff_ffff
+            if k >= d.talks.len() || !d.talks[k].open || d.talks[k].gen.to_u64() != ev.token.raw >> 32 { continue }
+            let ok: bool = try { d.pump(k, id, store, std.sys.Clock.now(), mut scratch)?; true } catch { _ => false }
+            if !ok { d.fail_talk(k, mut none) }
+        }
+        for k in 0..d.talks.len() {
+            if !d.talks[k].open || !d.talks[k].busy || !d.talks[k].called { continue }
+            // Without an answer, the other side agreeing to the protocol has to do.
+            if if answer { d.talks[k].peer.replies.len() > 0 } else { d.talks[k].peer.is_quiet() } {
+                d.talks[k].peer.replies = []
+                d.talks[k].busy = false
+                done += 1
+            }
+        }
+    }
+    for k in 0..d.talks.len() { if d.talks[k].open { d.hang_up(k) } }
+    done
+}
+
+/// Tells the network that this node has `c`. Returns how many nodes wrote it down.
+pub fn Dht.provide(mut d: Dht, id: Identity, store: Store, c: Cid) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    let .Some(key) = dht_key(c) else { return 0 }
+    let f = d.search(id, store, .Closest, key)?
+    let me = std.bytes.Bytes.new()
+    push_field(mut me, 0x0au8, peer_id_of(public_key_pb(id.public)))
+    for a in id.addresses { push_field(mut me, 0x12u8, a) }
+    let m = dht_message(2u8, key)
+    push_field(mut m, 0x4au8, me)
+    d.tell(id, store, f.nearest, m, false)?
+}
+
+/// Hands an IPNS record to the nodes that keep it. Returns how many took it.
+pub fn Dht.put_record(mut d: Dht, id: Identity, store: Store, name: [u8], rec: [u8]) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    let key = ipns_key(name)
+    let f = d.search(id, store, .Closest, key)?
+    let r = std.bytes.Bytes.new()
+    push_field(mut r, 0x0au8, key)
+    push_field(mut r, 0x12u8, rec)
+    let m = dht_message(0u8, key)
+    push_field(mut m, 0x1au8, r)
+    d.tell(id, store, f.nearest, m, true)?
+}
+
+pub fn ipns_key(name: [u8]) -> Vec<u8> {
+    let key: Vec<u8> = b"/ipns/".to_vec()
+    key.push_bytes(name)
+    key
+}
+
+/// A CID's place in the DHT is that of its multihash, whatever its codec.
+priv fn dht_key(c: Cid) -> Option<Vec<u8>> {
+    let d = c.digest()?
+    let key: Vec<u8> = b"\x12\x20".to_vec()
+    key.push_bytes(d.raw)
+    .Some(move key)
+}
+
+/// Who has `c`, according to the DHT. Peers whose addresses are missing are looked up as well.
+pub fn Dht.providers(mut d: Dht, id: Identity, store: Store, c: Cid) -> Vec<PeerAddress>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    let .Some(key) = dht_key(c) else { return [] }
+    let f = d.search(id, store, .Providers, key)?
+    let out: Vec<PeerAddress> = []
+    for p in f.providers { out.push(p.copy_of()) }
+    for i in 0..std.num.min<u64>(f.homeless.len(), 4) {
+        if out.len() >= 3 { break }
+        let _ = d.search(id, store, .Closest, f.homeless[i])?
+        if d.known.get_cloned(f.homeless[i]) is .Some(w) {
+            for a in d.contacts[w].addrs { if d.may_dial(a) {
+                out.push(PeerAddress { host: a.ip().text(), port: a.port(), id: base58(f.homeless[i]), trusted: d.lan })
+                break
+            } }
+        }
+    }
+    out
+}
+
+/// Remembers whom this node met, so that it needs no bootstrap nodes next time.
+pub fn Dht.remember(d: Dht) needs { std.sys.Fs } {
+    let t: str = ""
+    let n: u64 = 0
+    for c in d.contacts {
+        if c.addrs.len() == 0 { continue }
+        t.push("${base58(c.id)} ${c.addrs[0].text()}\n")
+        n += 1
+        if n >= KEPT { break }
+    }
+    if n == 0 { return }
+    let _ = try std.sys.Fs.make_dir_all("${d.dir}/dht")
+    let _ = try std.sys.Fs.write_durable("${d.dir}/dht/nodes", t, .Ordered)
+}

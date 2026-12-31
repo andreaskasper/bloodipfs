@@ -59,6 +59,8 @@ jobs:
         run: python3 test/kubo.py build/bloodipfs "$RUNNER_TEMP/kubo/ipfs"
       - name: Bitswap with Kubo
         run: python3 test/peers.py build/bloodipfs "$RUNNER_TEMP/kubo/ipfs"
+      - name: A DHT of Kubo nodes
+        run: python3 test/dht.py build/bloodipfs "$RUNNER_TEMP/kubo/ipfs"
       - name: Announcements, read by IPNI's own library
         run: |
           (cd test/ipni && go build -o ../../build/ipnicheck .)
@@ -85,7 +87,32 @@ jobs:
           build/bloodipfs resolve docs.ipfs.tech en.wikipedia-on-ipfs.org k51qzi5uqu5dip7dqovvkldk0lz03wjkc2cndoskxpyh742gvcd5fw4mudsorj
           timeout 300 build/bloodipfs fetch /ipns/docs.ipfs.tech
           build/bloodipfs pin ls
+      - name: Through the DHT alone
+        env:
+          BIPFS_DHT: "on"
+          BIPFS_ROUTERS: ""
+          BIPFS_GATEWAYS: ""
+        run: |
+          export BLOODIPFS_PATH="$RUNNER_TEMP/dht"
+          time timeout 120 build/bloodipfs find --dht bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi
+          time timeout 120 build/bloodipfs find --dht QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG
+          time timeout 120 build/bloodipfs resolve k51qzi5uqu5dip7dqovvkldk0lz03wjkc2cndoskxpyh742gvcd5fw4mudsorj
+          wc -l "$BLOODIPFS_PATH/dht/nodes"
+          time timeout 180 build/bloodipfs fetch bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi
+      - name: Write a name into the DHT and read it from another repository
+        if: always()
+        env:
+          BIPFS_DHT: "on"
+          BIPFS_ROUTERS: ""
+        run: |
+          export BLOODIPFS_PATH="$RUNNER_TEMP/writer"
+          cid=$(echo "bloodipfs $GITHUB_RUN_ID" | build/bloodipfs add -q -)
+          time timeout 120 build/bloodipfs publish "$cid"
+          name=$(build/bloodipfs key ls | cut -d' ' -f1)
+          export BLOODIPFS_PATH="$RUNNER_TEMP/reader"
+          time timeout 120 build/bloodipfs resolve "$name" | grep "$cid"
       - name: From peers, over Bitswap
+        if: always()
         run: timeout 120 python3 test/public_peers.py build/bloodipfs
 
   image:
