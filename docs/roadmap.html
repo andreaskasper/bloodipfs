@@ -51,15 +51,15 @@
 <h1 style="font-size:clamp(1.9rem,4vw,2.6rem)">Roadmap</h1>
 <p class="lede">One question decides here: does it make the node more useful without making it a second Kubo? Nothing below is a promise.</p>
 <h2>Done</h2>
-<ul><li>Files, folders and sharded folders with the same CIDs as Kubo</li><li>Packs with an index, safe against crashes, and a clean-up</li><li>CAR files, adding without copying, comparing folders</li><li>Trustless gateway and files by path, checked with the IPFS conformance suite</li><li>Fetching over HTTPS and Bitswap, serving over Bitswap</li><li>Announcements to IPNI</li><li>The DHT: finding, announcing, and IPNS names</li><li>Names: DNSLink and IPNS, reading and publishing, and whole websites by host</li><li>Fetching from all sources at once</li><li>bloodfs, the repository as a drive</li><li>Gateway on several cores</li><li>Releases and images for x86-64 and arm64</li><li>A part of Kubo&rsquo;s API, and Prometheus metrics</li></ul>
+<ul><li>Files, folders and sharded folders with the same CIDs as Kubo</li><li>Packs with an index, safe against crashes, and a clean-up</li><li>CAR files, adding without copying, comparing folders</li><li>Trustless gateway and files by path, checked with the IPFS conformance suite</li><li>Fetching over HTTPS and Bitswap, serving over Bitswap</li><li>Announcements to IPNI</li><li>The DHT: finding, announcing, and IPNS names</li><li>Names: DNSLink and IPNS, reading and publishing, and whole websites by host</li><li>Fetching from all sources at once</li><li>bloodfs, a drive that also gets what is missing</li><li>Subdomains for every CID</li><li>Mirrors that follow a name</li><li>Gateway and peers on several cores</li><li>Releases and images for x86-64 and arm64</li><li>A part of Kubo&rsquo;s API, and Prometheus metrics</li></ul>
 </section>
 <section id="next">
 <h2>Likely next</h2>
-<div class="grid grid-2"><div class="card"><h3>A drive that fetches</h3><p>Open a file that is not here yet, and wait a moment for it.</p></div><div class="card"><h3>Peers on several cores</h3><p>The gateway has it. Bitswap still runs on one.</p></div><div class="card"><h3>Subdomain gateway</h3><p>An origin of its own for every CID, as sites with a name have it already.</p></div><div class="card"><h3>Following names</h3><p>A node that keeps a mirror up to date by itself, without a timer.</p></div></div>
+<div class="grid grid-2"><div class="card"><h3>Peers behind a router</h3><p>Four in ten providers can only be reached through a relay. If this node is reachable, they could call back.</p></div><div class="card"><h3>A block list</h3><p>For gateways that everybody may use.</p></div><div class="card"><h3>Folders as TAR</h3><p>One download for a whole folder.</p></div><div class="card"><h3>A limit for the drive</h3><p>A cache that empties itself when it gets too big.</p></div></div>
 </section>
 <section id="maybe">
 <h2>Under consideration</h2>
-<ul><li>QUIC, once Blood has it</li><li>Exporting folders as TAR</li><li>A block list for public gateways</li><li>Writing through the drive</li></ul>
+<ul><li><strong>QUIC.</strong> Blood has a package for it, but without the certificates in both directions that libp2p needs, and it wants an OpenSSL that few distributions have. Of 160 providers in a sample, 5 were reachable over QUIC only.</li><li>Writing through the drive</li></ul>
 </section>
 <section id="no">
 <h2>Rejected</h2>

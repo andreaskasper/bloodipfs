@@ -55,6 +55,9 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -qy fuse3
           python3 test/mount.py build/bloodipfs
           sudo python3 test/mount.py build/bloodipfs
+          python3 test/mount_fetch.py build/bloodipfs
+      - name: Mirrors
+        run: python3 test/follow.py build/bloodipfs
       - name: Same CIDs as Kubo
         run: python3 test/kubo.py build/bloodipfs "$RUNNER_TEMP/kubo/ipfs"
       - name: Bitswap with Kubo
@@ -87,6 +90,18 @@ jobs:
           build/bloodipfs resolve docs.ipfs.tech en.wikipedia-on-ipfs.org k51qzi5uqu5dip7dqovvkldk0lz03wjkc2cndoskxpyh742gvcd5fw4mudsorj
           timeout 300 build/bloodipfs fetch /ipns/docs.ipfs.tech
           build/bloodipfs pin ls
+      - name: The drive, without having fetched anything
+        if: always()
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy fuse3
+          export BLOODIPFS_PATH="$RUNNER_TEMP/drive"
+          mkdir -p "$RUNNER_TEMP/m"
+          build/bloodipfs mount --fetch "$RUNNER_TEMP/m" & sleep 1
+          time timeout 60 ls -l "$RUNNER_TEMP/m/docs.ipfs.tech"
+          time timeout 60 head -c 300 "$RUNNER_TEMP/m/docs.ipfs.tech/index.html"
+          time timeout 60 ls "$RUNNER_TEMP/m/en.wikipedia-on-ipfs.org"
+          time timeout 60 grep -o "<title>.*</title>" "$RUNNER_TEMP/m/en.wikipedia-on-ipfs.org/wiki/West_Coast_Swing" || true
+          build/bloodipfs stat; kill %1; wait %1
       - name: Through the DHT alone
         env:
           BIPFS_DHT: "on"

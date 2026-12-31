@@ -56,7 +56,7 @@
 </section>
 <section id="visible">
 <h2>What others can see</h2>
-<p>Whoever reaches the gateway or the peer port gets every block whose CID they know, pinned or not, announced or not. CIDs turn up in logs, links and browser histories. Do not treat them as passwords, and encrypt what must stay secret before you add it.</p><ul><li><strong>After <code>add</code>:</strong> nothing. It does not touch the network.</li><li><strong>During <code>fetch</code> and <code>resolve</code>:</strong> the router, the DNS server and the sources learn your address and which CIDs and names you want. When the DHT is searched, so do a few dozen of its nodes.</li><li><strong>After <code>publish</code>:</strong> the name and the CID are public. While <code>serve</code> runs, it contacts the router twice a day to renew them, and only then.</li><li><strong>After <code>announce</code>:</strong> the hashes of all blocks, your address and your node&rsquo;s identity are public. With <code>--dht</code> it is the CIDs you named instead of all blocks.</li></ul>
+<p>Whoever reaches the gateway or the peer port gets every block whose CID they know, pinned or not, announced or not. CIDs turn up in logs, links and browser histories. Do not treat them as passwords, and encrypt what must stay secret before you add it.</p><ul><li><strong>After <code>add</code>:</strong> nothing. It does not touch the network.</li><li><strong>During <code>fetch</code> and <code>resolve</code>:</strong> the router, the DNS server and the sources learn your address and which CIDs and names you want. When the DHT is searched, so do a few dozen of its nodes.</li><li><strong>After <code>publish</code>:</strong> the name and the CID are public. While <code>serve</code> runs, it contacts the router twice a day to renew them.</li><li><strong>After <code>follow</code>:</strong> the DNS server or router sees your node ask for the name again and again.</li><li><strong>With <code>mount --fetch</code>:</strong> every program that looks at the drive can cause requests. In its top folder, anything that looks like a domain is looked up.</li><li><strong>After <code>announce</code>:</strong> the hashes of all blocks, your address and your node&rsquo;s identity are public. With <code>--dht</code> it is the CIDs you named instead of all blocks.</li></ul>
 </section>
 <section id="defences">
 <h2>Defences</h2>
@@ -65,8 +65,8 @@
 <tr><td>A provider points at your own network</td><td>From routing answers, only names over HTTPS and public addresses are used. The same goes for addresses from the DHT.</td></tr>
 <tr><td>A name points to something forged</td><td>IPNS records need a valid signature by the key in the name. DNSLinks are as trustworthy as the resolver in <code>BIPFS_DNS</code>.</td></tr>
 <tr><td>A web page uses the API behind your back</td><td>Requests with an <code>Origin</code> or <code>Referer</code> header are refused, and GET is not accepted.</td></tr>
-<tr><td>A stranger fills the disk</td><td>The gateway never fetches. Only commands and the API write.</td></tr>
-<tr><td>A damaged disk</td><td>The command line and the drive check every block they read. The gateway sends them as they are, as its clients can check them; <code>bipfs verify</code> finds damage.</td></tr>
+<tr><td>A stranger fills the disk</td><td>The gateway never fetches. Only commands, the API and names you follow write.</td></tr>
+<tr><td>A damaged disk</td><td>The command line and the drive check every block they read. The gateway and the peers get them as they are, as they can check them; <code>bipfs verify</code> finds damage.</td></tr>
 <tr><td>File names that lead out of the target folder</td><td><code>get</code> refuses <code>..</code>, slashes and empty names.</td></tr>
 <tr><td>Scripts in folder pages</td><td>Names are escaped, and the page forbids scripts by its content policy.</td></tr>
 <tr><td>Slow or stalled connections</td><td>30 seconds for a request, 10 for a peer&rsquo;s handshake.</td></tr>
@@ -75,7 +75,7 @@
 </section>
 <section id="limits">
 <h2>Known limits</h2>
-<ul><li>There is no rate limit per client. Use a proxy or the firewall.</li><li>The API has no password. Do not put it on a public address.</li><li>Sites under one path gateway share a browser origin. Use <code>BIPFS_TRUSTLESS=1</code> for the public.</li><li>There is no block list. Whatever is in the repository is served.</li></ul>
+<ul><li>There is no rate limit per client. Use a proxy or the firewall.</li><li>The API has no password. Do not put it on a public address.</li><li>Sites under one path gateway share a browser origin. Use <code>BIPFS_SUBDOMAINS</code>, or <code>BIPFS_TRUSTLESS=1</code> for the public.</li><li>There is no block list. Whatever is in the repository is served.</li></ul>
 </section>
 <section id="report">
 <h2>Reporting a problem</h2>

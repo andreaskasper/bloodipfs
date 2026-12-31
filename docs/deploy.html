@@ -108,7 +108,7 @@ BIPFS_PUBLIC_SWARM=/ip4/203.0.113.7/tcp/4001</pre></div><p>In Docker, <code>BIPF
 </section>
 <section id="limits">
 <h2>Limits</h2>
-<ul><li><strong>File descriptors:</strong> keep <code>BIPFS_MAX_CONNECTIONS</code> and <code>BIPFS_MAX_PEERS</code> together below <code>ulimit -n</code>.</li><li><strong>Memory:</strong> a few megabytes, plus 52 bytes per block and gateway thread for the index. A terabyte in blocks of 1 MiB needs about 55 MB per thread. <code>BIPFS_THREADS=1</code> saves the rest.</li><li><strong>CPU:</strong> the gateway uses up to four cores, peers one. <code>add</code>, <code>get</code> and <code>verify</code> use all of them.</li></ul>
+<ul><li><strong>File descriptors:</strong> keep <code>BIPFS_MAX_CONNECTIONS</code> and <code>BIPFS_MAX_PEERS</code> together below <code>ulimit -n</code>.</li><li><strong>Memory:</strong> a few megabytes, plus 52 bytes per block and gateway thread for the index. A terabyte in blocks of 1 MiB needs about 55 MB per thread. <code>BIPFS_THREADS=1</code> saves the rest.</li><li><strong>CPU:</strong> the gateway and the peers use up to four cores. <code>add</code>, <code>get</code> and <code>verify</code> use all of them.</li></ul>
 </section>
 <section id="updates">
 <h2>Updates and backups</h2>

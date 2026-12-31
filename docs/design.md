@@ -71,7 +71,7 @@ blocks anyway.
 
 One event loop per core, up to four, each with a poller and its own view of the
 repository. All of them accept from the same socket, so the one that is free first
-takes the next connection. The first loop also serves the peers. The API has its
+takes the next connection. They accept browsers and peers alike. The API has its
 own thread, because it waits for slow clients and disks, and so has the renewal of
 published names. The protocol code for peers
 (`peer.blood`, `noise.blood`) does no I/O: bytes go in and bytes come out, which
@@ -167,3 +167,24 @@ from Blood's standard library, which calls them unaudited. The Noise handshake o
 top is part of this repository and was tested against go-libp2p. What travels
 there is public by design: blocks for anybody who knows their CID. The worst case
 is an observer who sees which ones.
+
+## The drive that waits
+
+`mount --fetch` answers the kernel from one thread and gets blocks in another. A
+request that lacks a block is parked, and the block goes on a list. Everything else
+is answered in the meantime, so one slow file does not stop the drive. When the
+block arrives, the parked request is tried again, and may find that it lacks the
+next one. An interrupted program takes its request back.
+
+The size of a raw file stands in its folder, so `ls -l` needs none of the files.
+Whoever reads a file in order gets the next 16 MiB in advance; a jump gets only the
+blocks it lands on. The workers are those of `fetch`. They hang up ten seconds after
+the last wish, and an idle drive has no connections.
+
+## Sending without moving
+
+`Bytes.consume` in Blood's standard library moves what is left to the front of the
+buffer. With a megabyte waiting for a socket that takes 64 KiB at a time, that was
+most of the work in 0.4.0. `queue.blood` remembers a position instead. Large blocks
+are read from their pack into the stream's queue and encrypted from there into the
+socket's queue, and nothing else touches them.
