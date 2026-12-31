@@ -1,0 +1,30 @@
+/// Bytes that wait: written at the end, taken from the front. `Bytes.consume` moves everything that
+/// is left to the front each time. This only remembers how far it is, and moves now and then.
+namespace bloodipfs
+
+pub struct Queue { pub buf: std.bytes.Bytes, priv at: u64 }
+
+pub fn Queue.new() -> Queue { Queue { buf: std.bytes.Bytes.new(), at: 0 } }
+
+pub fn Queue.len(q: Queue) -> u64 { q.buf.len() - q.at }
+
+/// Where in `buf` the front is.
+pub fn Queue.start(q: Queue) -> u64 { q.at }
+
+pub fn Queue.view_of(q: Queue) -> [u8] { q.buf.view_range(q.at, q.buf.len()) }
+
+pub fn Queue.view_range(q: Queue, from: u64, to: u64) -> [u8] { q.buf.view_range(q.at + from, q.at + to) }
+
+pub fn Queue.clear(mut q: Queue) {
+    q.buf.clear()
+    q.at = 0
+}
+
+pub fn Queue.consume(mut q: Queue, n: u64) {
+    q.at += n
+    if q.at >= q.buf.len() { q.clear() } else if q.at >= 65_536 && q.at * 2 >= q.buf.len() {
+        // At most as much is moved as was taken since the last time.
+        q.buf.consume(q.at)
+        q.at = 0
+    }
+}

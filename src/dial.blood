@@ -106,7 +106,7 @@ priv fn PeerLink.exchange(mut l: PeerLink, id: Identity, store: Store, until: u6
     let _ = std.sys.Poll.wait(mut l.poll, mut ready, .Some(until - now)) catch { _ => fail Corrupt { what: "poller" } }
     if ready.len() == 0 { return }
     if l.peer.out.len() > 0 {
-        let r: Result<u64, std.sys.IoError> = lend(l.fd) { fd => try std.sys.Net.send_from(fd, l.peer.out, 0) }
+        let r: Result<u64, std.sys.IoError> = lend(l.fd) { fd => try std.sys.Net.send_from(fd, l.peer.out.buf, l.peer.out.start()) }
         match r {
             .Ok(n) => l.peer.out.consume(n),
             .Err(e) => if !(e.kind is .WouldBlock) { fail Corrupt { what: "connection" } },

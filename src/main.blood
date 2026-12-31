@@ -88,12 +88,14 @@ priv fn try_serve(mut store: Store, number: u64, common: Shared, options: NodeOp
 }
 
 /// An event loop besides the first one, with its own view of the repository.
-priv fn helper_loop(number: u64, common: Shared, options: NodeOptions, dir: str, now: u64)
+priv fn helper_loop(number: u64, common: Shared, options: NodeOptions, dir: str, addresses: Vec<Vec<u8>>, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys } {
     let trouble: Option<str> = try {
         let store = Store.open(dir)?
         defer store.close()
-        try_serve(mut store, number, common, options, load_identity(dir)?, { => false }, now)
+        let id = load_identity(dir)?
+        id.addresses = addresses.map({ a => a.clone() })
+        try_serve(mut store, number, common, options, move id, { => false }, now)
     } catch {
         RepoError { what } => .Some(what.clone()),
         std.sys.IoError { path, kind } => .Some("$path: $kind"),
@@ -160,11 +162,12 @@ priv fn cmd_serve(mut store: Store, names: NameSources)
 priv fn run_node(mut store: Store, common: Shared, options: NodeOptions, move id: Identity, own: Identity, names: NameSources, api: i32, signals: std.sys.SignalWatcher, now: u64) -> Option<str>
     needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks } {
     let dir: str = store.dir.clone()
+    let addresses: Vec<Vec<u8>> = id.addresses.map({ a => a.clone() })
     scope {
         // The API waits for slow clients and disks. The gateway should not.
         let a = fork { if api >= 0 { serve_api(dir, api, own) } }
         let r = fork { renew(dir, names, own) }
-        let h = fork { std.tasks.for_n_unordered(common.loops - 1, 64, { i => helper_loop(i + 1, common, options, dir, now) }) }
+        let h = fork { std.tasks.for_n_unordered(common.loops - 1, 64, { i => helper_loop(i + 1, common, options, dir, addresses, now) }) }
         let out = try_serve(mut store, 0, common, options, move id, { => (try std.sys.Signals.try_recv(signals)) is .Ok(s) && s is .Some(_) }, now)
         common.stop.store(true, .Release)
         std.tasks.Task.cancel(move a)

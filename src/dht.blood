@@ -232,7 +232,7 @@ priv fn Dht.hang_up(mut d: Dht, k: u64) needs { std.sys.Net, std.sys.Poll } {
     close_raw(d.talks[k].fd)
     d.talks[k].open = false
     d.talks[k].peer.reset()
-    d.talks[k].peer.out = std.bytes.Bytes.new()
+    d.talks[k].peer.out = Queue.new()
 }
 
 /// Starts a connection to a contact, or finds the one there is.
@@ -306,7 +306,7 @@ priv fn Dht.pump(mut d: Dht, k: u64, id: Identity, store: Store, now: u64, mut s
 
 priv fn Dht.flush(mut d: Dht, k: u64) needs { std.sys.Net, std.sys.Poll } fails { Corrupt } {
     while d.talks[k].peer.out.len() > 0 {
-        let r: Result<u64, std.sys.IoError> = lend(d.talks[k].fd) { fd => try std.sys.Net.send_from(fd, d.talks[k].peer.out, 0) }
+        let r: Result<u64, std.sys.IoError> = lend(d.talks[k].fd) { fd => try std.sys.Net.send_from(fd, d.talks[k].peer.out.buf, d.talks[k].peer.out.start()) }
         match r {
             .Ok(n) => d.talks[k].peer.out.consume(n),
             .Err(e) => {

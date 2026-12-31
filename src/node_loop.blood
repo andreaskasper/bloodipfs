@@ -1,4 +1,4 @@
-/// The node's event loop: one thread, one poller, the gateway and the peers.
+/// The node's event loops: each has one thread, one poller, and its share of the browsers and peers.
 namespace bloodipfs
 
 priv const GATEWAY_TOKEN: u64 = 0xffff_ffff_ffff_fff0
@@ -84,8 +84,8 @@ pub fn listen_on(at: Option<std.sys.SocketAddr>, backlog: i32) -> i32 needs { st
     raw
 }
 
-/// What the event loops of a node have in common. All of them accept from the same socket: whoever is
-/// free first gets the next connection. Only the first one speaks to peers and hears signals.
+/// What the event loops of a node have in common. All of them accept from the same sockets: whoever is
+/// free first gets the next connection, from a browser or from a peer. Only the first one hears signals.
 pub struct Shared {
     gateway: i32,
     swarm: i32,
@@ -102,7 +102,7 @@ pub fn serve(mut store: Store, number: u64, common: Shared, options: NodeOptions
     fails { std.sys.IoError, RepoError } {
     let l = Loop {
         poll: std.sys.Poll.open()?, clients: [], free: [], max_conns: std.num.max<u64>(options.max_conns / common.loops, 1), peers: [], free_peers: [],
-        max_peers: options.max_peers, scratch: std.bytes.Bytes.with_capacity(65_536), accept_most: if common.loops == 1 { ACCEPT_BATCH } else { 2 },
+        max_peers: std.num.max<u64>(options.max_peers / common.loops, 1), scratch: std.bytes.Bytes.with_capacity(65_536), accept_most: if common.loops == 1 { ACCEPT_BATCH } else { 2 },
         g: Gateway {
             number, options: GatewayOptions { trustless: options.trustless }, counters: Counters {}, started_s: now_s, now_s, peers: PeerCounters {}, refreshed_ms: 0, id: move id, names: [], names_seen: 0,
         },
@@ -110,7 +110,7 @@ pub fn serve(mut store: Store, number: u64, common: Shared, options: NodeOptions
     defer l.close_all()
     let gateway: i32 = common.gateway
     if gateway >= 0 { std.sys.Poll.register(mut l.poll, gateway, std.sys.Token { raw: GATEWAY_TOKEN }, std.sys.Interest.of(.Readable))? }
-    let swarm: i32 = if number == 0 { common.swarm } else { -1 }
+    let swarm: i32 = common.swarm
     if swarm >= 0 { std.sys.Poll.register(mut l.poll, swarm, std.sys.Token { raw: SWARM_TOKEN }, std.sys.Interest.of(.Readable))? }
     let ready: Vec<std.sys.PollEvent> = []
     let checked_ms: u64 = 0
@@ -328,7 +328,7 @@ priv const HANDSHAKE_MS: u64 = 10_000
 priv const SILENCE_MS: u64 = 120_000
 
 priv fn Loop.accept_peers(mut l: Loop, listener: i32, now_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, NodeSys } {
-    for _ in 0..ACCEPT_BATCH {
+    for _ in 0..l.accept_most {
         let .Some(fd) = accept_one(listener) else { return }
         let made = try Peer.new(false)
         let .Ok(peer) = made else { close_raw(fd); return }
@@ -357,7 +357,7 @@ priv fn Loop.drop_peer(mut l: Loop, slot: u64) needs { std.sys.Net, std.sys.Poll
     std.sys.Poll.deregister(mut l.poll, fd) ?? ()
     close_raw(fd)
     l.peers[slot].open = false
-    l.peers[slot].peer.out = std.bytes.Bytes.new()
+    l.peers[slot].peer.out = Queue.new()
     l.peers[slot].peer.reset()
     l.free_peers.push(slot)
     l.g.peers.open -= 1
@@ -395,7 +395,7 @@ priv fn Loop.on_peer(mut l: Loop, store: Store, ev: std.sys.PollEvent, now_ms: u
             return l.drop_peer(slot)
         }
         if l.peers[slot].peer.out.len() == 0 { break }
-        let r: Result<u64, std.sys.IoError> = lend(fd) { f => try std.sys.Net.send_from(f, l.peers[slot].peer.out, 0) }
+        let r: Result<u64, std.sys.IoError> = lend(fd) { f => try std.sys.Net.send_from(f, l.peers[slot].peer.out.buf, l.peers[slot].peer.out.start()) }
         match r {
             .Ok(n) => {
                 l.peers[slot].peer.out.consume(n)

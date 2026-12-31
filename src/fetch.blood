@@ -286,8 +286,9 @@ priv fn peer_worker(i: u64, address: PeerAddress, id: Identity, store: Store, bo
             } }
             let here: Vec<bool> = Vec.filled(cids.len(), false)
             for g in move got {
-                here[g.0] = true
-                if answers.send(Reply { source: i, cid: cids[g.0].copy_of(), status: 200, body: g.1.clone() }).is_err() { break }
+                let (at, body) = move g
+                here[at] = true
+                if answers.send(Reply { source: i, cid: cids[at].copy_of(), status: 200, body: move body }).is_err() { break }
             }
             for k in 0..cids.len() { if !here[k] { if answers.send(Reply { source: i, cid: cids[k].copy_of(), status: 404, body: [] }).is_err() { break } } }
         }
@@ -344,7 +345,8 @@ priv fn collect_dag(mut store: Store, root: Cid, sources: [Origin], board: std.s
         }
         if fresh.len() > 0 { board.with { mut b => for w in fresh { b.waiting.push(Want { cid: w.cid.copy_of(), tried: 0, trouble: false, round: 1, since: 0, copies: 0, by: 0 }) } } }
         if open == 0 { break }
-        if answers.try_recv() is .Ok(a) {
+        if answers.try_recv() is .Ok(a0) {
+            let a: Reply = move a0
             let fresh_one: bool = board.with { mut b => b.settle(a) }
             if !fresh_one { continue }
             open -= 1
@@ -354,7 +356,7 @@ priv fn collect_dag(mut store: Store, root: Cid, sources: [Origin], board: std.s
             let links = links_of(a.cid, a.body)?
             links.reverse()
             for l in move links { todo.push(move l) }
-            if a.cid.digest() is .Some(d) { good.push((d, a.body.clone())) }
+            if a.cid.digest() is .Some(d) { good.push((d, std.mem.replace(mut a.body, []))) }
             if held >= FLUSH_BYTES || good.len() >= FLUSH_BLOCKS {
                 keep_blocks(mut store, mut good)?
                 held = 0

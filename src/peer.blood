@@ -32,9 +32,9 @@ priv struct Stream {
     /// What this node asked for when it opened the stream.
     proto: str,
     speaks: Speaks,
-    rx: std.bytes.Bytes,
+    rx: Queue,
     /// Waits for the other side's window.
-    tx: std.bytes.Bytes,
+    tx: Queue,
     window: u64,
     /// Received since the last window update.
     eaten: u64,
@@ -65,10 +65,10 @@ pub struct Peer {
     priv send: Option<Cipher>,
     priv recv: Option<Cipher>,
     /// Received from the socket, and what of it is decrypted.
-    priv wire: std.bytes.Bytes,
-    priv inner: std.bytes.Bytes,
+    priv wire: Queue,
+    priv inner: Queue,
     /// Goes to the socket.
-    pub out: std.bytes.Bytes,
+    pub out: Queue,
     priv streams: Vec<Stream>,
     priv next_id: u32,
     /// The stream our Bitswap messages go out on.
@@ -82,13 +82,13 @@ pub struct Peer {
 
 pub fn Peer.new(dialer: bool) -> Peer needs { std.sys.Random } fails { std.os.Errno } {
     let p = Peer {
-        dialer, phase: .Greeting, greeted: false, hs: Handshake.new(dialer)?, send: .None, recv: .None, wire: std.bytes.Bytes.new(),
-        inner: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), streams: [], next_id: if dialer { 1u32 } else { 2u32 }, talk: .None,
+        dialer, phase: .Greeting, greeted: false, hs: Handshake.new(dialer)?, send: .None, recv: .None, wire: Queue.new(),
+        inner: Queue.new(), out: Queue.new(), streams: [], next_id: if dialer { 1u32 } else { 2u32 }, talk: .None,
         due: std.VecDeque.new(), arrived: [], replies: [],
     }
     if dialer {
-        push_line(mut p.out, MSS)
-        push_line(mut p.out, NOISE)
+        push_line(mut p.out.buf, MSS)
+        push_line(mut p.out.buf, NOISE)
     }
     p
 }
@@ -97,8 +97,8 @@ pub fn Peer.is_open(p: Peer) -> bool { p.phase is .Open }
 
 /// Gives back the memory of a connection that is over.
 pub fn Peer.reset(mut p: Peer) {
-    p.wire = std.bytes.Bytes.new()
-    p.inner = std.bytes.Bytes.new()
+    p.wire = Queue.new()
+    p.inner = Queue.new()
     p.streams = []
     p.due = std.VecDeque.new()
     p.arrived = []
@@ -114,7 +114,7 @@ priv fn push_line(mut out: std.bytes.Bytes, line: str) {
 }
 
 /// Takes one line of multistream-select off the front, without its line break.
-priv fn take_line(mut b: std.bytes.Bytes) -> Option<str> fails { Corrupt } {
+priv fn take_line(mut b: Queue) -> Option<str> fails { Corrupt } {
     if b.len() == 0 { return .None }
     let len: u64 = b.view_of()[0].to_u64()
     // Every name here is shorter than 128 bytes; longer ones are nothing this node speaks.
@@ -139,8 +139,8 @@ priv fn Peer.seal(mut p: Peer, plain: [u8]) fails { Corrupt } {
     let at: u64 = 0
     while at < plain.len {
         let n: u64 = std.num.min<u64>(plain.len - at, 65_519)
-        p.out.push_u16_be((n + 16).to_u16())
-        c.seal(b"", plain[at..at + n], mut p.out)?
+        p.out.buf.push_u16_be((n + 16).to_u16())
+        c.seal(b"", plain[at..at + n], mut p.out.buf)?
         at += n
     }
     p.send = .Some(c)
@@ -159,9 +159,25 @@ priv fn Peer.frame(mut p: Peer, kind: u8, flags: u16, id: u32, length: u32, body
     p.seal(f)?
 }
 
+/// One Yamux frame with the first `n` bytes of a stream's `tx`. Long ones are encrypted from where they
+/// are, with the head in a message of its own: to Noise all of this is one flow of bytes.
+priv fn Peer.data_frame(mut p: Peer, k: u64, n: u64) fails { Corrupt } {
+    if n < 4_096 {
+        let part = std.bytes.Bytes.with_capacity(n)
+        part.push_bytes(p.streams[k].tx.view_range(0, n))
+        return p.frame(0, 0, p.streams[k].id, n.to_u32(), part)?
+    }
+    p.frame(0, 0, p.streams[k].id, n.to_u32(), b"")?
+    let .Some(c0) = p.send else { fail Corrupt { what: "handshake order" } }
+    let c: Cipher = c0
+    p.out.buf.push_u16_be((n + 16).to_u16())
+    c.seal(b"", p.streams[k].tx.view_range(0, n), mut p.out.buf)?
+    p.send = .Some(c)
+}
+
 /// Takes bytes from the socket and does everything they allow. A failure ends the connection.
 pub fn Peer.feed(mut p: Peer, id: Identity, store: Store, mut n: PeerCounters, data: [u8]) needs { std.sys.Fs } fails { Corrupt } {
-    p.wire.push_bytes(data)
+    p.wire.buf.push_bytes(data)
     if p.phase is .Greeting { p.greet()? }
     if p.phase is .Secure { p.shake(id)? }
     if p.phase is .Muxer || p.phase is .Open {
@@ -177,19 +193,19 @@ priv fn Peer.greet(mut p: Peer) fails { Corrupt } {
         if !p.greeted {
             if line != MSS { fail Corrupt { what: "greeting" } }
             p.greeted = true
-            if !p.dialer { push_line(mut p.out, MSS) }
+            if !p.dialer { push_line(mut p.out.buf, MSS) }
         } else if line == NOISE {
-            if !p.dialer { push_line(mut p.out, NOISE) }
+            if !p.dialer { push_line(mut p.out.buf, NOISE) }
             p.phase = .Secure
             p.greeted = false
         } else if p.dialer { fail Corrupt { what: "peer, it does not speak Noise" } }
-        else { push_line(mut p.out, "na") }
+        else { push_line(mut p.out.buf, "na") }
     }
 }
 
 priv fn Peer.shake(mut p: Peer, id: Identity) fails { Corrupt } {
     loop {
-        let spoke = p.hs.speak(id, mut p.out)?
+        let spoke = p.hs.speak(id, mut p.out.buf)?
         if p.hs.step > 2 { break }
         if spoke { continue }
         if p.wire.len() < 2 { return }
@@ -219,7 +235,7 @@ priv fn Peer.decrypt(mut p: Peer) fails { Corrupt } {
     while p.wire.len() - at >= 2 {
         let len: u64 = (p.wire.view_of()[at].to_u64() << 8) | p.wire.view_of()[at + 1].to_u64()
         if p.wire.len() - at < 2 + len { break }
-        c.open(b"", p.wire.view_range(at + 2, at + 2 + len), mut p.inner)?
+        c.open(b"", p.wire.view_range(at + 2, at + 2 + len), mut p.inner.buf)?
         at += 2 + len
     }
     p.wire.consume(at)
@@ -271,7 +287,7 @@ priv fn Peer.demux(mut p: Peer, id: Identity, store: Store, mut n: PeerCounters)
             if flags & 1u16 != 0u16 && theirs {
                 if p.streams.len() >= MAX_STREAMS { p.frame(1, 8, sid, 0, b"")? } else {
                     p.streams.push(Stream {
-                        id: sid, ours: false, proto: "", speaks: .Unknown, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), window: WINDOW, eaten: 0, finish: false,
+                        id: sid, ours: false, proto: "", speaks: .Unknown, rx: Queue.new(), tx: Queue.new(), window: WINDOW, eaten: 0, finish: false,
                         finished: false, greeted: false, over: false,
                     })
                     p.frame(1, 2, sid, 0, b"")?
@@ -286,7 +302,7 @@ priv fn Peer.demux(mut p: Peer, id: Identity, store: Store, mut n: PeerCounters)
                 if p.streams[k].window > 1 << 40 { fail Corrupt { what: "Yamux window" } }
             }
             if body > 0 {
-                p.streams[k].rx.push_bytes(p.inner.view_range(at + 12, at + 12 + body))
+                p.streams[k].rx.buf.push_bytes(p.inner.view_range(at + 12, at + 12 + body))
                 p.streams[k].eaten += body
                 if p.streams[k].eaten > WINDOW / 2 {
                     let grant: u32 = p.streams[k].eaten.to_u32()
@@ -314,11 +330,9 @@ priv fn Peer.demux(mut p: Peer, id: Identity, store: Store, mut n: PeerCounters)
 priv fn Peer.drain(mut p: Peer, k: u64) fails { Corrupt } {
     while p.streams[k].tx.len() > 0 && p.streams[k].window > 0 {
         let n: u64 = std.num.min<u64>(std.num.min<u64>(p.streams[k].tx.len(), p.streams[k].window), 65_000)
-        let part = std.bytes.Bytes.with_capacity(n)
-        part.push_bytes(p.streams[k].tx.view_range(0, n))
+        p.data_frame(k, n)?
         p.streams[k].tx.consume(n)
         p.streams[k].window -= n
-        p.frame(0, 0, p.streams[k].id, n.to_u32(), part)?
     }
     if p.streams[k].finish && !p.streams[k].finished && p.streams[k].tx.len() == 0 {
         p.streams[k].finished = true
@@ -333,7 +347,7 @@ priv fn Peer.converse(mut p: Peer, k: u64, id: Identity, store: Store, mut n: Pe
         if !p.streams[k].greeted {
             if line != MSS { fail Corrupt { what: "greeting" } }
             p.streams[k].greeted = true
-            if !p.streams[k].ours { push_line(mut p.streams[k].tx, MSS) }
+            if !p.streams[k].ours { push_line(mut p.streams[k].tx.buf, MSS) }
             continue
         }
         if p.streams[k].ours {
@@ -343,12 +357,12 @@ priv fn Peer.converse(mut p: Peer, k: u64, id: Identity, store: Store, mut n: Pe
             continue
         }
         let speaks: Speaks = match line { "/ipfs/id/1.0.0" => .Identify, "/ipfs/ping/1.0.0" => .Ping, "/ipfs/bitswap/1.2.0" => .Bitswap, _ => .Unknown }
-        push_line(mut p.streams[k].tx, if speaks is .Unknown { "na" } else { line })
+        push_line(mut p.streams[k].tx.buf, if speaks is .Unknown { "na" } else { line })
         p.streams[k].speaks = speaks
         if speaks is .Identify {
             let info = identify_message(id)
-            push_varint(mut p.streams[k].tx, info.len())
-            p.streams[k].tx.push_bytes(info)
+            push_varint(mut p.streams[k].tx.buf, info.len())
+            p.streams[k].tx.buf.push_bytes(info)
             p.streams[k].finish = true
         }
     }
@@ -360,7 +374,7 @@ priv fn Peer.converse(mut p: Peer, k: u64, id: Identity, store: Store, mut n: Pe
             let echo = std.bytes.Bytes.new()
             echo.push_bytes(p.streams[k].rx.view_range(0, whole))
             p.streams[k].rx.consume(whole)
-            p.streams[k].tx.push_bytes(echo)
+            p.streams[k].tx.buf.push_bytes(echo)
         },
         .Call => {
             // One answer with its length in front.
@@ -378,8 +392,10 @@ priv fn Peer.converse(mut p: Peer, k: u64, id: Identity, store: Store, mut n: Pe
             } else if b.len >= 10 { fail Corrupt { what: "answer" } }
         },
         .Bitswap => {
+            // Set aside while it is read, because reading may write to the same stream.
+            let rx: Queue = std.mem.replace(mut p.streams[k].rx, Queue.new())
             loop {
-                let b: [u8] = p.streams[k].rx.view_of()
+                let b: [u8] = rx.view_of()
                 // The length may still be on its way.
                 let ends: Option<u64> = b[0..std.num.min<u64>(b.len, 10)].find_index({ x => x < 128u8 })
                 if ends is .None {
@@ -390,10 +406,10 @@ priv fn Peer.converse(mut p: Peer, k: u64, id: Identity, store: Store, mut n: Pe
                 let len = read_varint(b, mut at)?
                 if len > MAX_MESSAGE { fail Corrupt { what: "Bitswap message size" } }
                 if b.len - at < len { break }
-                let body: Vec<u8> = b[at..at + len].to_vec()
-                p.streams[k].rx.consume(at + len)
-                p.message(body, store, mut n)?
+                p.message(rx.view_range(at, at + len), store, mut n)?
+                rx.consume(at + len)
             }
+            p.streams[k].rx = move rx
         },
         _ => p.streams[k].rx.clear(),
     }
@@ -492,11 +508,11 @@ priv fn Peer.talk_stream(mut p: Peer) -> u64 fails { Corrupt } {
     if p.talk is .Some(sid) { if p.index_of(sid) is .Some(k) { return k } }
     let sid: u32 = p.next_id
     p.next_id = sid + 2u32
-    let tx = std.bytes.Bytes.new()
-    push_line(mut tx, MSS)
-    push_line(mut tx, BITSWAP)
+    let tx = Queue.new()
+    push_line(mut tx.buf, MSS)
+    push_line(mut tx.buf, BITSWAP)
     p.streams.push(Stream {
-        id: sid, ours: true, proto: BITSWAP, speaks: .Unknown, rx: std.bytes.Bytes.new(), tx: move tx, window: WINDOW, eaten: 0, finish: false, finished: false, greeted: false, over: false,
+        id: sid, ours: true, proto: BITSWAP, speaks: .Unknown, rx: Queue.new(), tx: move tx, window: WINDOW, eaten: 0, finish: false, finished: false, greeted: false, over: false,
     })
     p.talk = .Some(sid)
     p.frame(1, 1, sid, 0, b"")?
@@ -508,13 +524,13 @@ priv fn Peer.talk_stream(mut p: Peer) -> u64 fails { Corrupt } {
 pub fn Peer.call(mut p: Peer, proto: str, message: [u8], answer: bool) fails { Corrupt } {
     let sid: u32 = p.next_id
     p.next_id = sid + 2u32
-    let tx = std.bytes.Bytes.new()
-    push_line(mut tx, MSS)
-    push_line(mut tx, proto)
-    push_varint(mut tx, message.len)
-    tx.push_bytes(message)
+    let tx = Queue.new()
+    push_line(mut tx.buf, MSS)
+    push_line(mut tx.buf, proto)
+    push_varint(mut tx.buf, message.len)
+    tx.buf.push_bytes(message)
     p.streams.push(Stream {
-        id: sid, ours: true, proto: proto.clone(), speaks: .Unknown, rx: std.bytes.Bytes.new(), tx: move tx, window: WINDOW, eaten: 0, finish: !answer, finished: false, greeted: false,
+        id: sid, ours: true, proto: proto.clone(), speaks: .Unknown, rx: Queue.new(), tx: move tx, window: WINDOW, eaten: 0, finish: !answer, finished: false, greeted: false,
         over: false,
     })
     p.frame(1, 1, sid, 0, b"")?
@@ -536,13 +552,61 @@ priv fn Peer.backlog(p: Peer) -> u64 {
     n
 }
 
+/// Blocks from this size on travel in a message of their own.
+priv const LARGE: u64 = 65_536
+
+priv fn field_size(n: u64) -> u64 { 1 + varint_size(n) + n }
+
+priv fn varint_size(n: u64) -> u64 {
+    let size: u64 = 1
+    let v: u64 = n >> 7
+    while v > 0 {
+        size += 1
+        v = v >> 7
+    }
+    size
+}
+
+/// Sends a large block from its pack without a stop in between, unchecked like everything the gateway
+/// sends from there: whoever gets it compares the hash anyway. Returns false if this is none.
+priv fn Peer.send_large(mut p: Peer, store: Store, c: Cid, mut n: PeerCounters) -> bool needs { std.sys.Fs } fails { Corrupt } {
+    let .Some(d) = c.digest() else { return false }
+    let .Some(place) = store.find(d) else { return false }
+    let len: u64 = place.len.to_u64()
+    if place.is_ref || len < LARGE { return false }
+    let prefix = std.bytes.Bytes.new()
+    push_varint(mut prefix, c.version.to_u64())
+    push_varint(mut prefix, c.codec)
+    prefix.push_bytes(b"\x12\x20")
+    let k = p.talk_stream()?
+    let before: u64 = p.streams[k].tx.buf.len()
+    let body: u64 = field_size(prefix.len()) + field_size(len)
+    p.streams[k].tx.buf.reserve(len + 64)
+    push_varint(mut p.streams[k].tx.buf, field_size(body))
+    p.streams[k].tx.buf.push_byte(0x1au8)
+    push_varint(mut p.streams[k].tx.buf, body)
+    push_field(mut p.streams[k].tx.buf, 0x0au8, prefix)
+    p.streams[k].tx.buf.push_byte(0x12u8)
+    push_varint(mut p.streams[k].tx.buf, len)
+    let read: bool = try { store.read_place(place, mut p.streams[k].tx.buf)?; true } catch { _ => false }
+    if !read {
+        p.streams[k].tx.buf.truncate(before)
+        return false
+    }
+    n.blocks_sent += 1
+    n.bytes_sent += len
+    p.drain(k)?
+    true
+}
+
 /// Answers wishes until enough waits for the socket.
 pub fn Peer.work(mut p: Peer, store: Store, mut n: PeerCounters) needs { std.sys.Fs } fails { Corrupt } {
     while p.has_work() {
         let m = std.bytes.Bytes.new()
-        while m.len() < 262_144 && p.due.pop_front() is .Some(d) {
+        while m.len() < 262_144 && p.backlog() < BACKLOG && p.due.pop_front() is .Some(d) {
             let answer: Answer = d.answer
             if answer is .Block {
+                if m.len() == 0 { if p.send_large(store, d.cid, mut n)? { continue } }
                 // A block that cannot be read is one this node does not have.
                 let block = store.load(d.cid) catch { _ => .None }
                 if block is .Some(b) {
@@ -565,14 +629,14 @@ pub fn Peer.work(mut p: Peer, store: Store, mut n: PeerCounters) needs { std.sys
             if answer is .DontHave { body.push_bytes(b"\x10\x01") }
             push_field(mut m, 0x22u8, body)
         }
-        p.say(m)?
+        if m.len() > 0 { p.say(m)? }
     }
 }
 
 priv fn Peer.say(mut p: Peer, m: [u8]) fails { Corrupt } {
     let k = p.talk_stream()?
-    push_varint(mut p.streams[k].tx, m.len)
-    p.streams[k].tx.push_bytes(m)
+    push_varint(mut p.streams[k].tx.buf, m.len)
+    p.streams[k].tx.buf.push_bytes(m)
     p.drain(k)?
 }
 
