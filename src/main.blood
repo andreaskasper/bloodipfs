@@ -1,7 +1,7 @@
 /// Finds the repository, runs a command and turns failures into messages.
 namespace bloodipfs
 
-pub const VERSION: str = "0.5.0"
+pub const VERSION: str = "0.5.1"
 
 priv fn repo_dir() -> str needs { std.sys.Env } fails { Usage } {
     if std.sys.Env.var("BLOODIPFS_PATH") is .Some(p) { if !p.is_empty() { return p } }
@@ -30,7 +30,31 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let store = Store.open(dir)?
     defer store.close()
     match cmd {
-        "add" => cmd_add(mut store, rest)?,
+        "add" => {
+            let url: str = setting("BIPFS_PUBLIC_URL", "")
+            let swarm = if dht_options()?.mode is .Off { [] } else { public_swarm()? }
+            // Better to say so now than after an hour of adding.
+            if rest.contains("--announce") {
+                if url.is_empty() && swarm.is_empty() { fail Usage { what: "--announce needs BIPFS_PUBLIC_URL or BIPFS_PUBLIC_SWARM, the address under which others reach this node" } }
+                if !url.is_empty() && url_multiaddr(url) is .None { fail Usage { what: "BIPFS_PUBLIC_URL must look like https://ipfs.example.com" } }
+            }
+            let roots: Vec<str> = cmd_add(mut store, rest)?.map({ c => c.text() })
+            if roots.is_empty() { return 0 }
+            let quiet: bool = rest.contains("-q")
+            let id = load_identity(dir)?
+            id.addresses = swarm
+            // Every way that is set up. Trouble with one does not stop the other.
+            let trouble: Vec<str> = []
+            if !url.is_empty() {
+                let what: str = try { cmd_announce(mut store, roots, id, url, urls("BIPFS_INDEXERS", "https://cid.contact"), quiet)?; "" } catch { RepoError { what } => what.clone(), _ => ? }
+                if !what.is_empty() { trouble.push(what) }
+            }
+            if !id.addresses.is_empty() {
+                let what: str = try { cmd_announce_dht(mut store, roots, id, dht_options()?, quiet)?; "" } catch { RepoError { what } => what.clone(), _ => ? }
+                if !what.is_empty() { trouble.push(what) }
+            }
+            if !trouble.is_empty() { fail RepoError { what: "added, but not announced everywhere: ${std.text.join(trouble, "; ")}" } }
+        },
         "cat" => cmd_cat(store, rest)?,
         "get" => cmd_get(store, rest)?,
         "ls" => cmd_ls(store, rest)?,
@@ -50,9 +74,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
             rest.retain({ x => x != "--dht" })
             let id = load_identity(dir)?
             id.addresses = public_swarm()?
-            cmd_announce_dht(mut store, rest, id, dht_options()?)?
+            cmd_announce_dht(mut store, rest, id, dht_options()?, false)?
         },
-        "announce" => cmd_announce(mut store, rest, load_identity(dir)?, setting("BIPFS_PUBLIC_URL", ""), urls("BIPFS_INDEXERS", "https://cid.contact"))?,
+        "announce" => cmd_announce(mut store, rest, load_identity(dir)?, setting("BIPFS_PUBLIC_URL", ""), urls("BIPFS_INDEXERS", "https://cid.contact"), false)?,
         "id" => std.sys.Stdio.write_out("${load_identity(dir)?.peer_id()}\n")?,
         "gc" => {
             let r = store.collect()?

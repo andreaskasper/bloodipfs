@@ -94,7 +94,7 @@ priv fn note_provided(store: Store, c: Cid, at: Option<u64>) needs { std.sys.Fs 
     write_provided(store.dir, list)?
 }
 
-pub fn cmd_announce_dht(mut store: Store, args: [str], id: Identity, o: DhtOptions)
+pub fn cmd_announce_dht(mut store: Store, args: [str], id: Identity, o: DhtOptions, quiet: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup }
     fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
     let a = parse_args(args, ["--remove"])?
@@ -125,7 +125,7 @@ pub fn cmd_announce_dht(mut store: Store, args: [str], id: Identity, o: DhtOptio
         store.lock()?
         note_provided(store, c, .Some((std.sys.Clock.wall().ns / 1_000_000_000).to_u64()))?
         store.unlock()?
-        std.sys.Stdio.write_out("announced ${c.text()} to $n nodes\n")?
+        if !quiet { std.sys.Stdio.write_out("announced ${c.text()} to $n nodes\n")? }
     }
     d.remember()
     if failed > 0 { fail RepoError { what: "$failed of ${roots.len()} CIDs could not be announced" } }

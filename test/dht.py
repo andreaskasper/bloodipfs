@@ -116,6 +116,10 @@ try:
     assert kubos[4]("cat", "/ipfs/" + own, timeout=60).stdout == mine
     assert ident in ours(me, "find", "--dht", own).stdout.decode()
 
+    both = ours(host, "add", "-q", "--announce", f"{TMP}/host.log").stdout.decode().strip()
+    assert ident in kubos[3]("routing", "findprovs", both).stdout.decode()
+    ours(host, "announce", "--dht", "--remove", both)
+
     if os.access("/dev/fuse", os.W_OK):
         print("the drive asks the DHT when nobody else has it")
         os.mkdir(TMP + "/mnt")

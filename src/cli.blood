@@ -10,6 +10,7 @@ bloodipfs, an IPFS node in Blood. Every command also works as `bipfs`.
 
 Files
   add [-r] [-w] [-H] [-q] [-n] [--nocopy] [--no-pin] PATH...   add files or folders ("-" reads stdin)
+      --announce     tell the network about it in the same step; see `announce`
       -r recursive   -w wrap in a folder   -H include hidden files   -q print CIDs only
       -n only compute the CID   --nocopy leave the data where it is   --no-pin
   cat CID[/PATH]                       write a file to stdout
@@ -103,10 +104,12 @@ priv fn add_stdin(mut store: Store, opts: AddOptions) -> Link needs { std.sys.Fs
     add_stream(mut store, opts, { mut b => try std.sys.Stdio.read_in(mut b) })?
 }
 
-pub fn cmd_add(mut store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+/// Returns the roots if they are to be announced.
+pub fn cmd_add(mut store: Store, args: [str]) -> Vec<Cid> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, RepoError, Usage } {
-    let a = parse_args(args, ["-r", "-w", "-H", "-q", "-n", "--nocopy", "--no-pin"])?
+    let a = parse_args(args, ["-r", "-w", "-H", "-q", "-n", "--nocopy", "--no-pin", "--announce"])?
     if a.rest.len() == 0 { fail Usage { what: "add needs a path" } }
+    if a.has("--announce") && (a.has("-n") || a.has("--no-pin")) { fail Usage { what: "--announce tells others that this node keeps something, so it does not go with -n or --no-pin" } }
     let quiet: bool = a.has("-q")
     let opts = AddOptions { nocopy: a.has("--nocopy"), hidden: a.has("-H"), only_hash: a.has("-n") }
     for p in a.rest {
@@ -146,10 +149,11 @@ pub fn cmd_add(mut store: Store, args: [str]) needs { std.sys.Fs, std.sys.Stdio,
         std.sys.Stdio.write_out(if quiet { "${top.cid.text()}\n" } else { "added ${top.cid.text()}\n" })?
         roots = [move top]
     }
-    if opts.only_hash { return }
+    if opts.only_hash { return [] }
     store.commit()?
     if !a.has("--no-pin") { for r in roots { store.pin(r.cid, std.text.from_utf8_lossy(r.name))? } }
     store.unlock()?
+    if a.has("--announce") { roots.map({ r => r.cid.copy_of() }) } else { [] }
 }
 
 /// The CID a target means, after following its path.

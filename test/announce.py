@@ -51,6 +51,21 @@ try:
     ads = announce("--remove", one)
     assert len(ads) == 3 and "entries=0 remove=true" in ads[0]
     assert len(announce()) == 4
+
+    # Both in one step. With -q, only the CID comes out.
+    p = subprocess.Popen([CHECK, "-listen", f"127.0.0.1:{IX}"], stdout=subprocess.PIPE)
+    time.sleep(0.7)
+    new = run("add", "-q", "--announce", "-", data=b"added and announced\n").strip()
+    assert "\n" not in new, new
+    assert f"root={new} entries=1 " in p.communicate(timeout=30)[0].decode()
+    assert new in run("pin", "ls")
+    for bad, env in ((["-n"], ENV), (["--no-pin"], ENV), ([], dict(ENV, BIPFS_PUBLIC_URL="")), ([], dict(ENV, BIPFS_PUBLIC_URL="nonsense"))):
+        r = subprocess.run([BIN, "add", "-q", "--announce", *bad, "-"], env=env, input=b"not added", capture_output=True)
+        assert r.returncode == 2 and not r.stdout, r
+    # Nobody listens now: the file is here all the same, and the exit code says what went wrong.
+    r = subprocess.run([BIN, "add", "-q", "--announce", "-"], env=ENV, input=b"kept\n", capture_output=True, text=False)
+    assert r.returncode == 1 and b"added, but not announced" in r.stderr, r
+    assert r.stdout.decode().strip() in run("pin", "ls")
     print("ok")
 finally:
     if node:

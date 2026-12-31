@@ -157,7 +157,7 @@ The [compose file](docker-compose.yml) has the settings worth knowing.
 
 | Command | What it does |
 | --- | --- |
-| `add [-r] [-w] [-H] [-q] [-n] [--nocopy] [--no-pin] PATH…` | Add files or folders; `-` reads stdin. `-n` only computes the CID. `--nocopy` leaves the data where it is and remembers the place. |
+| `add [-r] [-w] [-H] [-q] [-n] [--nocopy] [--no-pin] [--announce] PATH…` | Add files or folders; `-` reads stdin. `-n` only computes the CID. `--nocopy` leaves the data where it is and remembers the place. `--announce` tells the network in the same step. |
 | `cat CID[/PATH]` · `get CID[/PATH] [-o TARGET]` · `ls CID[/PATH]` | Read. Every block is checked against its hash on the way out. |
 | `diff CID CID` | What changed between two folders |
 | `fetch CID\|NAME [--peer ADDRESS] [--replace]` | Bring a CID, or what a name like `/ipns/example.com` points to, here from the network and pin it. `--replace` releases what the name pointed to before. All sources are asked at once, and interrupted fetches continue where they stopped. |
@@ -243,7 +243,9 @@ bipfs publish --key blog "$(bipfs add -r -q site/)"
 ```
 
 This makes the CID public. For others to get the content as well, the node has to
-be reachable, and `announce` has to tell them where it is.
+be reachable, and `announce` has to tell them where it is, or `add --announce`
+right away. It uses every way that is set up: the indexers with
+`BIPFS_PUBLIC_URL`, the DHT with `BIPFS_PUBLIC_SWARM`.
 
 The gateway never looks up a name for a visitor. It knows what you gave it.
 

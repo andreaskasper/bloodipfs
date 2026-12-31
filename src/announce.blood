@@ -152,7 +152,7 @@ priv fn announcement(id: Identity, head: Cid, addr: str) -> std.bytes.Bytes {
 }
 
 /// Advertises pins (or `args`) and calls the indexers.
-pub fn cmd_announce(mut store: Store, args: [str], id: Identity, url: str, indexers: [str])
+pub fn cmd_announce(mut store: Store, args: [str], id: Identity, url: str, indexers: [str], quiet: bool)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, http.Client }
     fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
     let a = parse_args(args, ["--remove"])?
@@ -188,7 +188,7 @@ pub fn cmd_announce(mut store: Store, args: [str], id: Identity, url: str, index
         let text: str = ""
         for c in current { text.push("$c\n") }
         std.sys.Fs.write_durable(list, text, .Stable)?
-        std.sys.Stdio.write_out("${if remove { "withdrew" } else { "advertised" }} ${r.text()}\n")?
+        if !quiet { std.sys.Stdio.write_out("${if remove { "withdrew" } else { "advertised" }} ${r.text()}\n")? }
         done += 1
     }
     let head = head_of(store.dir)?
@@ -203,7 +203,7 @@ pub fn cmd_announce(mut store: Store, args: [str], id: Identity, url: str, index
         let typed = req.with_header("Content-Type", "application/octet-stream") catch { _ => fail Usage { what: "BIPFS_INDEXERS" } }
         let r = try http.Client.execute(typed)
         match r {
-            .Ok(resp) => if resp.status == 200u16 || resp.status == 204u16 { std.sys.Stdio.write_out("announced to $i\n")? }
+            .Ok(resp) => if resp.status == 200u16 || resp.status == 204u16 { if !quiet { std.sys.Stdio.write_out("announced to $i\n")? } }
                 else { fail RepoError { what: "$i answers with status ${resp.status}: ${std.text.from_utf8_lossy(resp.body.view_of()[0..std.num.min<u64>(200, resp.body.len())])}" } },
             .Err(_) => fail RepoError { what: "$i cannot be reached" },
         }
