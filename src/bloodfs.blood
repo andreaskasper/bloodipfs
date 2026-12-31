@@ -137,7 +137,8 @@ pub fn Mount.answer(mut m: Mount, store: Store, req: [u8]) -> std.bytes.Bytes ne
         NotHere { cid } => {
             if m.fetching {
                 m.missing = (try parse_cid(cid)).ok()
-                m.from = m.origin_of(node)
+                // In the root folder, what is missing is the root of something new.
+                m.from = if node == 1 && m.nodes[0].sort is .Pins { (try parse_cid(cid)).ok() ?? m.origin_of(node) } else { m.origin_of(node) }
             }
             EIO
         },

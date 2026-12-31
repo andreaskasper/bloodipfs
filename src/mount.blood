@@ -107,7 +107,7 @@ priv fn Errands.note(mut e: Errands, m: Mount, supply: Supply, req: [u8]) -> boo
     let wishes: Vec<Wish> = []
     if m.missing is .Some(c) { wishes.push(Wish { root: m.from.copy_of(), cid: c.copy_of() }) }
     if m.soon.len() > 0 {
-        let root = m.origin_of(u64_from(req, 16))
+        let root: Cid = if m.missing is .Some(_) { m.from.copy_of() } else { m.origin_of(u64_from(req, 16)) }
         for c in m.soon { wishes.push(Wish { root: root.copy_of(), cid: c.copy_of() }) }
     }
     let fresh: Vec<Wish> = []

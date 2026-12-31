@@ -116,6 +116,18 @@ try:
     assert kubos[4]("cat", "/ipfs/" + own, timeout=60).stdout == mine
     assert ident in ours(me, "find", "--dht", own).stdout.decode()
 
+    if os.access("/dev/fuse", os.W_OK):
+        print("the drive asks the DHT when nobody else has it")
+        os.mkdir(TMP + "/mnt")
+        drive = subprocess.Popen([BIN, "mount", "--fetch", TMP + "/mnt"], env=dict(node("drive"), BIPFS_DHT="auto", BIPFS_ROUTERS="http://127.0.0.1:1", BIPFS_GATEWAYS="http://127.0.0.1:1"), stderr=subprocess.PIPE, text=True)
+        procs.append(drive)
+        assert "mounted" in drive.stderr.readline()
+        start = time.time()
+        assert open(f"{TMP}/mnt/{cid}", "rb").read() == data
+        print(f"  {time.time() - start:.2f} s")
+        drive.terminate()
+        assert drive.wait(10) == 0
+
     print("names")
     name = ours(host, "publish", own).stdout.decode()
     key = next(w for w in name.replace("/ipns/", " ").replace(":", " ").split() if w.startswith("k51"))
