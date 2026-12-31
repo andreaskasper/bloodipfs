@@ -3,24 +3,25 @@
 
     python3 test/bench/add.py build/bloodipfs /path/to/ipfs [GIB]
 """
-import os, resource, shutil, subprocess, sys, tempfile, time
+import os, shutil, subprocess, sys, tempfile
 
 BIN, KUBO = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 GIB = int(sys.argv[3]) if len(sys.argv) > 3 else 4
 TMP = tempfile.mkdtemp(prefix="bipfs-bench-")
 ENV = dict(os.environ, BLOODIPFS_PATH=TMP + "/ours", IPFS_PATH=TMP + "/kubo", IPFS_TELEMETRY="off")
+MEASURE = TMP + "/measure"
+subprocess.run(["cc", "-O2", "-o", MEASURE, os.path.join(os.path.dirname(os.path.abspath(__file__)), "measure.c")], check=True)
 
 
 def timed(label, *cmd):
     """Runs a command; prints wall time, CPU time and peak memory."""
-    start = time.time()
-    p = subprocess.Popen(cmd, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([MEASURE, *cmd], env=dict(ENV, MEASURE=TMP + "/measured"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     last = b""
     while chunk := p.stdout.read(1 << 20):
         last = chunk
-    _, status, use = os.wait4(p.pid, 0)
-    wall = time.time() - start
-    print(f"{label:34} {wall:7.2f} s {use.ru_utime + use.ru_stime:7.2f} s CPU {use.ru_maxrss / 1024:7.0f} MB{'' if status == 0 else '  FAILED'}")
+    status = p.wait()
+    wall, cpu, peak = map(float, open(TMP + "/measured").read().split())
+    print(f"{label:34} {wall:7.2f} s {cpu:7.2f} s CPU {peak / 1024:7.0f} MB{'' if status == 0 else '  FAILED'}")
     return last.decode(errors="replace").split()[-1] if last and len(last) < 200 else ""
 
 

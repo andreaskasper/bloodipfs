@@ -34,7 +34,7 @@ jobs:
           sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$BLOOD_VERSION"
           export PATH="$HOME/.blood/bin:$PATH"
           # Runs on any CPU of its kind. What makes hashing fast is found at run time.
-          (cd src && blood test && BLOOD_CPU=generic blood build --release --lto full -o ../build/bloodipfs)
+          (cd src && blood test && BLOOD_CPU=generic blood build --release --lto full --opt 2 -o ../build/bloodipfs)
       - name: Test what will be published
         run: |
           python3 -W ignore test/e2e.py build/bloodipfs

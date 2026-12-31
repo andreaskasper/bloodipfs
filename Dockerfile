@@ -8,7 +8,7 @@ ARG BLOOD_CPU=
 COPY src /src
 WORKDIR /src
 RUN [ -n "$BLOOD_CPU" ] && export BLOOD_CPU || unset BLOOD_CPU; \
-    blood test && blood build --release --lto full -o /bloodipfs
+    blood test && blood build --release --lto full --opt 2 -o /bloodipfs
 # The binary needs libc and its loader. The certificates are for `fetch` and `announce`.
 RUN mkdir -p /out/usr/local/bin /out/etc/ssl/certs /out/data \
  && cp /bloodipfs /out/usr/local/bin/ && ln -s bloodipfs /out/usr/local/bin/bipfs \

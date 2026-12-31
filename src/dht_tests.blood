@@ -46,6 +46,10 @@ test "only plain TCP addresses are dialled" {
     let six: Vec<u8> = b"\x29\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x06\x0f\xa1".to_vec()
     assert tcp_addresses([six.clone()]).len() == 1
     // A web socket, a circuit through somebody else, port 0, and nothing at all.
+    let relayed: Vec<u8> = b"\x04\x01\x02\x03\x04\x06\x0f\xa1\xa5\x03\x02ab".to_vec()
+    assert tcp_addresses([relayed.clone()]).len() == 1
+    relayed.push_bytes(b"\xa2\x02")
+    assert tcp_addresses([move relayed]).len() == 0
     six.push_bytes(b"\xdd\x03")
     assert tcp_addresses([move six, b"\x04\x01\x02\x03\x04\x06\x0f\xa1\xa2\x02".to_vec(), b"\x04\x01\x02\x03\x04\x06\x00\x00".to_vec(), []]).len() == 0
 }

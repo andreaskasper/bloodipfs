@@ -17,7 +17,7 @@ priv const SEARCH_NS: u64 = 60_000_000_000
 /// After the first provider, others get this long to turn up.
 priv const LINGER_NS: u64 = 1_500_000_000
 /// Enough people who have something.
-priv const PROVIDERS: u64 = 8
+priv const PROVIDERS: u64 = 16
 /// Known nodes to keep, in memory and on disk.
 priv const POOL: u64 = 2_000
 priv const KEPT: u64 = 300
@@ -123,7 +123,8 @@ pub fn tcp_addresses(raw: [Vec<u8>]) -> Vec<std.sys.SocketAddr> {
         let at: u64 = if is_four { 5 } else { 17 }
         if m.len() < at + 3 || (!is_four && m[0] != 41u8) || m[at] != 6u8 { continue }
         // Behind the port there may only be the peer ID again. Anything else is another transport.
-        if m.len() > at + 3 && !(m.len() > at + 5 && m[at + 3] == 0xa5u8 && m[at + 4] == 3u8) { continue }
+        // With something behind the ID, it is a relay's address and not that of the peer.
+        if m.len() > at + 3 && !(m.len() > at + 5 && m[at + 3] == 0xa5u8 && m[at + 4] == 3u8 && m.len() == at + 6 + m[at + 5].to_u64()) { continue }
         let port: u16 = (m[at + 1].to_u16() << 8) | m[at + 2].to_u16()
         if port == 0u16 { continue }
         let ip: str = if is_four { "${m[1]}.${m[2]}.${m[3]}.${m[4]}" } else {

@@ -242,7 +242,7 @@ Needs Linux, Blood 0.0.28, Clang 16 or newer and `lld`.
 ```bash
 cd src
 blood test
-blood build --release --lto full -o ../build/bloodipfs
+blood build --release --lto full --opt 2 -o ../build/bloodipfs
 sudo install ../build/bloodipfs /usr/local/bin/ && sudo ln -s bloodipfs /usr/local/bin/bipfs
 ```
 
