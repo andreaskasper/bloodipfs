@@ -17,7 +17,7 @@ def port():
 
 
 GW, IX = port(), port()
-ENV = dict(os.environ, BLOODIPFS_PATH=TMP + "/repo", BIPFS_GATEWAY=f"127.0.0.1:{GW}", BIPFS_API="off", BIPFS_SWARM="off", BIPFS_PUBLIC_URL=f"http://127.0.0.1:{GW}", BIPFS_INDEXERS=f"http://127.0.0.1:{IX}")
+ENV = dict(os.environ, BIPFS_DHT="off", BLOODIPFS_PATH=TMP + "/repo", BIPFS_GATEWAY=f"127.0.0.1:{GW}", BIPFS_API="off", BIPFS_SWARM="off", BIPFS_PUBLIC_URL=f"http://127.0.0.1:{GW}", BIPFS_INDEXERS=f"http://127.0.0.1:{IX}")
 
 
 def run(*args, data=None):

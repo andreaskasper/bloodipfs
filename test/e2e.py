@@ -10,6 +10,8 @@ import base64, hashlib, http.client, http.server, json, os, random, shutil, sign
 from urllib.parse import parse_qs, quote, urlsplit
 
 BIN = os.path.abspath(sys.argv[1])
+# What is tested here must not depend on the public network.
+os.environ["BIPFS_DHT"] = "off"
 TMP = tempfile.mkdtemp(prefix="bipfs-e2e-")
 rng = random.Random(7)
 nodes = []

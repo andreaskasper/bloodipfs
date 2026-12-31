@@ -17,7 +17,7 @@ def port():
 
 
 GW, SW, KSW, KAPI, KGW = (port() for _ in range(5))
-ENV = dict(os.environ, BLOODIPFS_PATH=TMP + "/ours", IPFS_PATH=TMP + "/kubo", IPFS_TELEMETRY="off", BIPFS_GATEWAY=f"127.0.0.1:{GW}", BIPFS_SWARM=f"127.0.0.1:{SW}", BIPFS_API="off")
+ENV = dict(os.environ, BIPFS_DHT="off", BLOODIPFS_PATH=TMP + "/ours", IPFS_PATH=TMP + "/kubo", IPFS_TELEMETRY="off", BIPFS_GATEWAY=f"127.0.0.1:{GW}", BIPFS_SWARM=f"127.0.0.1:{SW}", BIPFS_API="off")
 procs = []
 
 

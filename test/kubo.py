@@ -8,7 +8,7 @@ import os, random, shutil, socket, subprocess, sys, tempfile, time
 BIN, KUBO = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 BIG = "--big" in sys.argv
 TMP = tempfile.mkdtemp(prefix="bipfs-kubo-")
-ENV = dict(os.environ, BLOODIPFS_PATH=TMP + "/ours", IPFS_PATH=TMP + "/kubo", IPFS_TELEMETRY="off")
+ENV = dict(os.environ, BIPFS_DHT="off", BLOODIPFS_PATH=TMP + "/ours", IPFS_PATH=TMP + "/kubo", IPFS_TELEMETRY="off")
 rng = random.Random(1)
 checks = 0
 

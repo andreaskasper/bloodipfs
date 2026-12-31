@@ -45,7 +45,7 @@ jobs:
         run: |
           blood check
           blood test
-          blood build --release -o ../build/bloodipfs
+          blood build --release --lto full --opt 2 -o ../build/bloodipfs
       - name: End to end
         run: python3 -W ignore test/e2e.py build/bloodipfs
       - name: Many sources at once
@@ -99,6 +99,11 @@ jobs:
           time timeout 120 build/bloodipfs resolve k51qzi5uqu5dip7dqovvkldk0lz03wjkc2cndoskxpyh742gvcd5fw4mudsorj
           wc -l "$BLOODIPFS_PATH/dht/nodes"
           time timeout 180 build/bloodipfs fetch bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi
+      - name: The same questions to Kubo
+        if: always()
+        run: |
+          curl -fsSL "https://github.com/ipfs/kubo/releases/download/$KUBO_VERSION/kubo_${KUBO_VERSION}_linux-amd64.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          python3 test/bench/dht.py build/bloodipfs "$RUNNER_TEMP/kubo/ipfs"
       - name: Write a name into the DHT and read it from another repository
         if: always()
         env:

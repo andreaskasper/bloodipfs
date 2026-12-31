@@ -17,7 +17,7 @@ def port():
 
 
 def run(repo, *args, ok=True, **env):
-    p = subprocess.run([BIN, *args], capture_output=True, text=True, env=dict(os.environ, BLOODIPFS_PATH=f"{TMP}/{repo}", **env), timeout=120)
+    p = subprocess.run([BIN, *args], capture_output=True, text=True, env=dict(os.environ, BIPFS_DHT="off", BLOODIPFS_PATH=f"{TMP}/{repo}", **env), timeout=120)
     if (p.returncode == 0) != ok:
         sys.exit(f"{args}: {p.returncode} {p.stderr}")
     return p.stdout if ok else p.stderr
@@ -88,7 +88,7 @@ try:
         open(f"{tree}/{i}", "wb").write(rng.randbytes(rng.randrange(1, 20000)))
     open(f"{tree}/big", "wb").write(rng.randbytes(40 << 20))
     root = run("origin", "add", "-r", "-q", tree).strip()
-    node = subprocess.Popen([BIN, "serve"], env=dict(os.environ, BLOODIPFS_PATH=f"{TMP}/origin", BIPFS_GATEWAY=f"127.0.0.1:{ORIGIN}"), stderr=subprocess.DEVNULL)
+    node = subprocess.Popen([BIN, "serve"], env=dict(os.environ, BIPFS_DHT="off", BLOODIPFS_PATH=f"{TMP}/origin", BIPFS_GATEWAY=f"127.0.0.1:{ORIGIN}"), stderr=subprocess.DEVNULL)
     time.sleep(0.5)
 
     def fetch(name, sources, limit, ok=True):

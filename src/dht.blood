@@ -10,7 +10,9 @@ priv const K: u64 = 20
 /// Connections at the same time while searching. Many addresses are dead, so more than usual.
 priv const WIDE: u64 = 24
 priv const CONNECT_NS: u64 = 3_000_000_000
-priv const CALL_NS: u64 = 8_000_000_000
+priv const CALL_NS: u64 = 5_000_000_000
+/// Whoever takes longer than this is not waited for, if others stand in.
+priv const SLOW_CONTACT_NS: u64 = 1_500_000_000
 priv const SEARCH_NS: u64 = 60_000_000_000
 /// After the first provider, others get this long to turn up.
 priv const LINGER_NS: u64 = 1_500_000_000
@@ -41,7 +43,7 @@ priv struct Contact { id: Vec<u8>, addrs: Vec<std.sys.SocketAddr> }
 priv enum State { New, Asked, Answered, Gone }
 
 /// Somebody on the way to a key, nearest first.
-priv struct Candidate { who: u64, dist: [u8; 32], state: State }
+priv struct Candidate { who: u64, dist: [u8; 32], state: State, since: u64 }
 
 priv struct Talk { fd: i32, gen: u32, peer: Peer, who: u64, connecting: bool, called: bool, busy: bool, until: u64, writing: bool, open: bool }
 
@@ -200,7 +202,7 @@ priv fn insert_near(mut c: Vec<Candidate>, who: u64, dist: [u8; 32]) {
     }
     // The same one cannot be further back: its distance would be the same.
     if at >= 200 { return }
-    c.push(Candidate { who, dist, state: .New })
+    c.push(Candidate { who, dist, state: .New, since: 0 })
     let i: u64 = c.len() - 1
     while i > at {
         c.swap(i, i - 1)
@@ -357,7 +359,7 @@ priv fn Dht.walk(mut d: Dht, id: Identity, store: Store, goal: Goal, key: [u8]) 
         let settled: bool = true
         let i: u64 = 0
         while i < near.len() && seen < K {
-            if near[i].state is .Gone { i += 1; continue }
+            if near[i].state is .Gone || (near[i].state is .Asked && now > near[i].since + SLOW_CONTACT_NS) { i += 1; continue }
             seen += 1
             if !(near[i].state is .Answered) { settled = false }
             if near[i].state is .New && busy < WIDE {
@@ -365,6 +367,7 @@ priv fn Dht.walk(mut d: Dht, id: Identity, store: Store, goal: Goal, key: [u8]) 
                 let k = d.dial(who, now)
                 if k is .Some(t) {
                     near[i].state = .Asked
+                    near[i].since = now
                     busy += 1
                     d.talks[t].called = false
                     d.talks[t].busy = true
@@ -376,7 +379,8 @@ priv fn Dht.walk(mut d: Dht, id: Identity, store: Store, goal: Goal, key: [u8]) 
             }
             i += 1
         }
-        if settled { break }
+        // Too few of them: then the slow ones count after all.
+        if settled && (seen >= K || busy == 0) { break }
         // Whoever is connected gets the question.
         for k in 0..d.talks.len() {
             if d.talks[k].open && d.talks[k].busy && !d.talks[k].called && d.talks[k].peer.is_open() {
@@ -481,7 +485,8 @@ priv fn Dht.tell(mut d: Dht, id: Identity, store: Store, to: [u64], message: [u8
             let sent: bool = try { d.talks[k].peer.call(proto(d), message, answer)?; d.flush(k)?; true } catch { _ => false }
             if !sent { d.fail_talk(k, mut none) }
         }
-        if open == 0 || std.sys.Clock.now() > until { break }
+        let late: bool = done >= to.len * 3 / 4 && std.sys.Clock.now() > now + SLOW_CONTACT_NS
+        if open == 0 || late || std.sys.Clock.now() > until { break }
         let _ = std.sys.Poll.wait(mut d.poll, mut ready, .Some(50_000_000))?
         for ev in ready {
             let k: u64 = ev.token.raw & 0xffff_ffff
