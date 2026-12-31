@@ -51,7 +51,7 @@
 <h1 style="font-size:clamp(1.9rem,4vw,2.6rem)">Roadmap</h1>
 <p class="lede">One question decides here: does it make the node more useful without making it a second Kubo? Nothing below is a promise.</p>
 <h2>Done</h2>
-<ul><li>Files, folders and sharded folders with the same CIDs as Kubo</li><li>Packs with an index, safe against crashes, and a clean-up</li><li>CAR files, adding without copying, comparing folders</li><li>Trustless gateway and files by path, checked with the IPFS conformance suite</li><li>Fetching over HTTPS and Bitswap, serving over Bitswap</li><li>Announcements to IPNI</li><li>Names: DNSLink and IPNS, reading and publishing, and whole websites by host</li><li>Fetching from all sources at once</li><li>bloodfs, the repository as a drive</li><li>Gateway on several cores</li><li>Releases and images for x86-64 and arm64</li><li>A part of Kubo&rsquo;s API, and Prometheus metrics</li></ul>
+<ul><li>Files, folders and sharded folders with the same CIDs as Kubo</li><li>Packs with an index, safe against crashes, and a clean-up</li><li>CAR files, adding without copying, comparing folders</li><li>Trustless gateway and files by path, checked with the IPFS conformance suite</li><li>Fetching over HTTPS and Bitswap, serving over Bitswap</li><li>Announcements to IPNI</li><li>The DHT: finding, announcing, and IPNS names</li><li>Names: DNSLink and IPNS, reading and publishing, and whole websites by host</li><li>Fetching from all sources at once</li><li>bloodfs, the repository as a drive</li><li>Gateway on several cores</li><li>Releases and images for x86-64 and arm64</li><li>A part of Kubo&rsquo;s API, and Prometheus metrics</li></ul>
 </section>
 <section id="next">
 <h2>Likely next</h2>
@@ -63,7 +63,7 @@
 </section>
 <section id="no">
 <h2>Rejected</h2>
-<ul><li><strong>A DHT node.</strong> Most of the traffic, memory and code of a full node, for something two HTTPS requests do. The <a href="https://github.com/andreaskasper/bloodipfs/blob/main/docs/design.md">design document</a> has the reasoning.</li><li><strong>Fetching for gateway visitors.</strong> An open door to anybody&rsquo;s content on your disk.</li><li><strong>Switches for chunk sizes and hash functions.</strong> The same file should have the same CID.</li><li><strong>A web interface.</strong> Prometheus and Grafana exist, and so does Kubo&rsquo;s.</li></ul>
+<ul><li><strong>Answering for the DHT.</strong> The node asks and writes. Being a server for others is most of the traffic and memory of a full node. The <a href="https://github.com/andreaskasper/bloodipfs/blob/main/docs/design.md">design document</a> has the reasoning.</li><li><strong>Fetching for gateway visitors.</strong> An open door to anybody&rsquo;s content on your disk.</li><li><strong>Switches for chunk sizes and hash functions.</strong> The same file should have the same CID.</li><li><strong>A web interface.</strong> Prometheus and Grafana exist, and so does Kubo&rsquo;s.</li></ul>
 </section>
   </div>
 </main>

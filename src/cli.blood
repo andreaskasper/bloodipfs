@@ -198,10 +198,13 @@ pub fn cmd_get(store: Store, args: [str]) needs { std.sys.Fs, std.tasks.Tasks, s
     warn("wrote $to")
 }
 
-pub fn cmd_cat(store: Store, args: [str]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio }
+pub fn cmd_cat(store: Store, args: [str]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, RepoError, NotHere, Corrupt, BadCid, BadPath, Usage } {
     let a = parse_args(args, [])?
     if a.rest.len() == 0 { fail Usage { what: "cat needs a CID" } }
+    // A pipe holds 64 KiB unless somebody asks for more, and every time it is full both sides wait.
+    // F_SETPIPE_SZ fails for everything that is no pipe, which is fine.
+    let _ = try std.os.Libc.fcntl(1, 1031, 1_048_576)
     for t in a.rest { copy_file(store, target(store, t)?, { b => try std.sys.Stdio.write_out(b) })? }
 }
 

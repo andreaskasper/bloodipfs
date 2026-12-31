@@ -92,11 +92,12 @@ network.
 worker that takes from it, starting with four at a time and doubling as long as the
 source keeps up. So nobody has to measure who is fast: the fast ones come back
 sooner. A block that is on its way for more than three seconds is given to a second
-source. Whoever fails four times in a row, or lies, gets nothing more for a while.
+source, and at the start, when everything waits for one block, after 0.3. Whoever fails four times in a row, or lies, gets nothing more for a while.
 
 **Being found.** `announce` writes a chain of signed advertisements that indexers
-such as cid.contact read from the gateway. This needs no DHT and no constant
-renewal: an advertisement stays valid until it is withdrawn.
+such as cid.contact read from the gateway. This needs no constant renewal: an
+advertisement stays valid until it is withdrawn. Nodes that look in the DHT do not
+see it, which is what `announce --dht` is for.
 
 ## Names
 
@@ -135,12 +136,29 @@ of 128 KiB, and hashing 1 MiB for each of them would be a waste.
 Mounting needs a system call that only root may make, or `fusermount3`, which hands
 over a descriptor through a socket. That part is C.
 
-## Why no DHT
+## The DHT, as a guest
 
-A node in the DHT keeps hundreds of connections open and has to repeat its
-provider records every day. That is most of the traffic, the memory and the code
-of a full node. Delegated routing and IPNI do the job with one request each. The
-price is that somebody runs these services; both can be replaced by a setting.
+A full member of the DHT keeps hundreds of connections open and answers strangers
+all day. That is most of the traffic, the memory and the code of a full node. The
+other half, asking and writing, needs none of it, and that half is in `dht.blood`.
+
+A search is one thread with one poller. It asks up to 24 nodes at the same time,
+always those closest to the key, and stops when the 20 closest have answered. Many
+addresses in the DHT are dead, so nobody waits: a node that has not answered after
+1.5 seconds counts as absent as long as others stand in, and its answer still
+counts if it comes. A search for providers ends earlier, 1.5 seconds after the
+first one was found. IPNS records are collected from several nodes, and the one
+with the highest sequence number and a valid signature wins.
+
+Up to 300 of the nodes it met are written to `dht/nodes` in the repository. The next
+command starts from them, which saves a few steps and the bootstrap nodes.
+
+What `announce --dht` wrote is listed in `dht/announced`. A running node repeats it
+every 20 hours, as the network forgets after 48. Only what was named is announced,
+not the blocks below it: whoever fetches the root asks the same peer for the rest.
+
+By default the DHT is the second choice. One HTTPS request is quicker and tells
+fewer strangers what somebody is looking for.
 
 ## Cryptography
 
