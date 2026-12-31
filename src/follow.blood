@@ -1,0 +1,155 @@
+/// Mirrors that keep themselves up to date: a running node looks every now and then where a name
+/// points, and fetches what is new. What did not change is here already.
+namespace bloodipfs
+
+/// A name to follow: how often to look, whether to clean up after a change, and when somebody last
+/// looked.
+@derive(Eq, Show)
+pub struct Followed { name: str, every_s: u64, tidy: bool, looked_s: u64 }
+
+priv const EVERY_S: u64 = 900
+priv const SHORTEST_S: u64 = 60
+
+/// Reads `90s`, `15m`, `2h` or `1d`.
+pub fn parse_duration(t: str) -> Option<u64> {
+    let b: [u8] = t
+    if b.len < 2 { return .None }
+    let n = parse_decimal(b[0..b.len - 1])?
+    let unit: u64 = match b[b.len - 1] { 's' => 1, 'm' => 60, 'h' => 3_600, 'd' => 86_400, _ => return .None }
+    if n > 366 * 86_400 { return .None }
+    .Some(n * unit)
+}
+
+priv fn duration_text(s: u64) -> str { if s % 86_400 == 0 { "${s / 86_400}d" } else if s % 3_600 == 0 { "${s / 3_600}h" } else if s % 60 == 0 { "${s / 60}m" } else { "${s}s" } }
+
+pub fn read_followed(text: str) -> Vec<Followed> {
+    let out: Vec<Followed> = []
+    for l in text.lines() {
+        let p = l.split(" ")
+        if p.len() != 4 { continue }
+        if parse_decimal(p[1]) is .Some(every) { if parse_decimal(p[3]) is .Some(looked) { out.push(Followed { name: p[0].clone(), every_s: std.num.max<u64>(every, SHORTEST_S), tidy: p[2] == "gc", looked_s: looked }) } }
+    }
+    out
+}
+
+pub fn followed_text(list: Vec<Followed>) -> str {
+    let t: str = ""
+    for f in list { t.push("${f.name} ${f.every_s} ${if f.tidy { "gc" } else { "-" }} ${f.looked_s}\n") }
+    t
+}
+
+priv fn load_followed(dir: str) -> Vec<Followed> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("$dir/followed") catch { _ => return [] }
+    read_followed(std.text.from_utf8_lossy(raw))
+}
+
+/// Changes the list under the write lock, as the command and the node may do so at the same time.
+priv fn change_followed(mut store: Store, name: str, to: Option<Followed>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
+    store.lock()?
+    let list = load_followed(store.dir)
+    let known: bool = list.any({ f => f.name == name })
+    list.retain({ f => f.name != name })
+    if to is .Some(f) { list.push(Followed { name: f.name.clone(), every_s: f.every_s, tidy: f.tidy, looked_s: f.looked_s }) }
+    std.sys.Fs.write_durable("${store.dir}/followed", followed_text(list), .Stable)?
+    store.unlock()?
+    known
+}
+
+priv fn now_s() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// Brings what `name` points to right now, if that is something new. Returns its CID in that case.
+priv fn catch_up(mut store: Store, name: str, tidy: bool, from: Sources, names: NameSources, id: Identity) -> Option<Cid>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid } {
+    let (c, path) = resolve_name(name, "", names)?
+    if path.len() > 1 { fail RepoError { what: "/ipns/$name leads into a folder, /ipfs/${c.text()}$path, and only whole CIDs can be followed" } }
+    let label: str = "/ipns/$name"
+    if store.pins()?.any({ p => p.name == label && p.cid == c }) { return .None }
+    fetch_dag(mut store, id, c, "", from, { _, _ => {} })?
+    store.lock()?
+    store.pin_as(c, label, true)?
+    store.unlock()?
+    if tidy { let _ = store.collect()? }
+    .Some(c.copy_of())
+}
+
+pub fn cmd_follow(mut store: Store, args: [str], from: Sources, names: NameSources, id: Identity)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup, std.os.Libc, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, Usage } {
+    let rest: Vec<str> = []
+    let every: u64 = EVERY_S
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] == "--every" && i + 1 < args.len {
+            let .Some(s) = parse_duration(args[i + 1]) else { fail Usage { what: "--every needs a time like 15m, 2h or 1d" } }
+            if s < SHORTEST_S { fail Usage { what: "--every must be a minute or more" } }
+            every = s
+            i += 2
+        } else {
+            rest.push(args[i].clone())
+            i += 1
+        }
+    }
+    let a = parse_args(rest, ["--gc", "--remove"])?
+    if a.rest.is_empty() {
+        let pins = store.pins()?
+        for f in load_followed(store.dir) {
+            let here: str = "nothing yet"
+            for p in pins { if p.name == "/ipns/${f.name}" { here = p.cid.text() } }
+            std.sys.Stdio.write_out("/ipns/${f.name} $here every ${duration_text(f.every_s)}${if f.tidy { " gc" } else { "" }}\n")?
+        }
+        return
+    }
+    for t in a.rest {
+        let .Some(n) = split_name(if t.starts_with("/") || t.contains("://") { t.clone() } else { "/ipns/$t" }) else { fail Usage { what: "follow needs a name like /ipns/example.com" } }
+        if n.1.len() > 1 { fail Usage { what: "follow takes a name without a path" } }
+        if a.has("--remove") {
+            if !change_followed(mut store, n.0, .None)? { fail RepoError { what: "/ipns/${n.0} is not followed" } }
+            std.sys.Stdio.write_out("no longer followed: /ipns/${n.0}; what is here stays pinned\n")?
+            continue
+        }
+        let c = catch_up(mut store, n.0, a.has("--gc"), from, names, id)?
+        let _ = change_followed(mut store, n.0, .Some(Followed { name: n.0.clone(), every_s: every, tidy: a.has("--gc"), looked_s: now_s() }))?
+        std.sys.Stdio.write_out("following /ipns/${n.0}${if c is .Some(x) { ", now ${x.text()}" } else { "" }}; `serve` looks every ${duration_text(every)}\n")?
+    }
+}
+
+/// Runs beside the event loops until the node ends.
+pub fn keep_following(dir: str, from: Sources, names: NameSources, id: Identity)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup, std.os.Libc, std.tasks.Tasks } {
+    let next: u64 = 0
+    // Names with trouble, and when to try again.
+    let later: Vec<(str, u64)> = []
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+        let now: u64 = now_s()
+        if now < next { continue }
+        next = now + 5
+        for f in load_followed(dir) {
+            if std.tasks.scope_cancelled() { return }
+            // A clock that was set back must not stop this for years.
+            if now < f.looked_s + f.every_s && now + f.every_s > f.looked_s { continue }
+            if later.any({ l => l.0 == f.name && now < l.1 && l.1 <= now + SHORTEST_S }) { continue }
+            later.retain({ l => l.0 != f.name })
+            let fine: bool = false
+            let say: str = try {
+                let store = Store.open(dir)?
+                defer store.close()
+                let got = catch_up(mut store, f.name, f.tidy, from, names, id)?
+                // Taken off the list in the meantime?
+                if load_followed(dir).any({ g => g.name == f.name }) { let _ = change_followed(mut store, f.name, .Some(Followed { looked_s: now_s(), name: f.name.clone(), every_s: f.every_s, tidy: f.tidy }))? }
+                fine = true
+                match got { .Some(c) => "is now ${c.text()}", .None => "" }
+            } catch {
+                RepoError { what } => what.clone(),
+                std.sys.IoError { path, kind } => "$path: $kind",
+                std.os.Errno { code } => "system error $code",
+                NotHere { cid } => "$cid is missing",
+                Corrupt { what } => "damaged or unsupported: $what",
+                BadCid { why, .. } => "leads nowhere: $why",
+            }
+            if !fine { later.push((f.name.clone(), now_s() + SHORTEST_S)) }
+            if !say.is_empty() { std.sys.Stdio.eprintln("bloodipfs: /ipns/${f.name}: $say") }
+        }
+    }
+}

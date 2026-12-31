@@ -17,7 +17,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     match cmd {
         "help" | "--help" | "-h" => { std.sys.Stdio.write_out(HELP)?; return 0 },
         "version" | "--version" => { std.sys.Stdio.write_out("bloodipfs $VERSION\n")?; return 0 },
-        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" | "resolve" | "find" | "publish" | "key" | "mount" => {},
+        "init" | "add" | "cat" | "get" | "ls" | "diff" | "pin" | "gc" | "verify" | "stat" | "car" | "block" | "serve" | "fetch" | "id" | "announce" | "resolve" | "find" | "publish" | "key" | "mount" | "follow" => {},
         _ => fail Usage { what: "unknown command $cmd" },
     }
     if cmd == "resolve" {
@@ -26,7 +26,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let dir = repo_dir()?
     // Reading from a repository that is not there is an error, writing to it creates it.
-    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "find" || cmd == "id" || cmd == "key" || (cmd == "mount" && rest.contains("--fetch")) { init_repo(dir)? }
+    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "follow" || cmd == "find" || cmd == "id" || cmd == "key" || (cmd == "mount" && rest.contains("--fetch")) { init_repo(dir)? }
     let store = Store.open(dir)?
     defer store.close()
     match cmd {
@@ -39,11 +39,12 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         "car" => cmd_car(mut store, rest)?,
         "stat" => cmd_stat(store)?,
         "verify" => { if !cmd_verify(mut store, rest)? { return 1 } },
-        "serve" => cmd_serve(mut store, name_sources()?)?,
+        "serve" => cmd_serve(mut store, sources()?, name_sources()?)?,
         "fetch" => cmd_fetch(mut store, rest, sources()?, name_sources()?, load_identity(dir)?)?,
         "publish" => cmd_publish(mut store, rest, name_sources()?)?,
         "key" => cmd_key(store, rest)?,
         "mount" => cmd_mount(mut store, rest, sources()?, name_sources()?)?,
+        "follow" => cmd_follow(mut store, rest, sources()?, name_sources()?, load_identity(dir)?)?,
         "find" => cmd_find(store, rest, sources()?, load_identity(dir)?)?,
         "announce" if rest.contains("--dht") => {
             rest.retain({ x => x != "--dht" })
@@ -104,7 +105,7 @@ priv fn helper_loop(number: u64, common: Shared, options: NodeOptions, dir: str,
     if trouble is .Some(what) { std.sys.Stdio.eprintln("bloodipfs: event loop $number: $what") }
 }
 
-priv fn cmd_serve(mut store: Store, names: NameSources)
+priv fn cmd_serve(mut store: Store, from: Sources, names: NameSources)
     needs { http.Client, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks }
     fails { std.sys.IoError, std.os.Errno, RepoError, Usage } {
     let .Some(max) = parse_decimal(setting("BIPFS_MAX_CONNECTIONS", "1000")) else { fail Usage { what: "BIPFS_MAX_CONNECTIONS must be a number" } }
@@ -153,13 +154,13 @@ priv fn cmd_serve(mut store: Store, names: NameSources)
     let tallies: Vec<Tally> = []
     for _ in 0..threads { tallies.push(Tally { gateway: Counters {}, peers: PeerCounters {} }) }
     let common = Shared { gateway, swarm, loops: threads, stop: std.sync.Atomic.new(false), tallies: std.sync.Mutex.new(move tallies) }
-    let trouble = run_node(mut store, common, options, move id, own, names, api, signals, now)
+    let trouble = run_node(mut store, common, options, move id, own, from, names, api, signals, now)
     common.close()
     if trouble is .Some(what) { fail RepoError { what: what.clone() } }
 }
 
 /// Everything a node does at the same time: event loops, the API, and renewing names.
-priv fn run_node(mut store: Store, common: Shared, options: NodeOptions, move id: Identity, own: Identity, names: NameSources, api: i32, signals: std.sys.SignalWatcher, now: u64) -> Option<str>
+priv fn run_node(mut store: Store, common: Shared, options: NodeOptions, move id: Identity, own: Identity, from: Sources, names: NameSources, api: i32, signals: std.sys.SignalWatcher, now: u64) -> Option<str>
     needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeSys, std.tasks.Tasks } {
     let dir: str = store.dir.clone()
     let addresses: Vec<Vec<u8>> = id.addresses.map({ a => a.clone() })
@@ -167,11 +168,13 @@ priv fn run_node(mut store: Store, common: Shared, options: NodeOptions, move id
         // The API waits for slow clients and disks. The gateway should not.
         let a = fork { if api >= 0 { serve_api(dir, api, own) } }
         let r = fork { renew(dir, names, own) }
+        let f = fork { keep_following(dir, from, names, own) }
         let h = fork { std.tasks.for_n_unordered(common.loops - 1, 64, { i => helper_loop(i + 1, common, options, dir, addresses, now) }) }
         let out = try_serve(mut store, 0, common, options, move id, { => (try std.sys.Signals.try_recv(signals)) is .Ok(s) && s is .Some(_) }, now)
         common.stop.store(true, .Release)
         std.tasks.Task.cancel(move a)
         std.tasks.Task.cancel(move r)
+        std.tasks.Task.cancel(move f)
         std.tasks.Task.cancel(move h)
         out
     }

@@ -27,6 +27,8 @@ Network
   serve                                run the gateway, the API and the peer-to-peer node
   fetch CID|NAME [--peer ADDRESS]      bring a CID, or what a name points to, here and pin it
       --replace   release what the name pointed to before
+  follow [--every 15m] [--gc] NAME...  the same, and `serve` keeps looking for new versions
+      --gc   delete what an old version alone needed      --remove   stop      without a name: list
   resolve NAME...                      show what a domain or an IPNS name points to
   publish [--key NAME] [--replace] CID point a name of your own to a CID; `serve` keeps it alive
       --renew   send all names again      --stop   let a name run out

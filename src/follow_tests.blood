@@ -1,0 +1,17 @@
+namespace bloodipfs
+
+test "times" {
+    assert parse_duration("90s") == .Some(90)
+    assert parse_duration("15m") == .Some(900)
+    assert parse_duration("2h") == .Some(7_200)
+    assert parse_duration("1d") == .Some(86_400)
+    for t in ["", "m", "5", "-1m", "5w", "99999999999999999999d", "400000000d"] { assert parse_duration(t) is .None }
+}
+
+test "the list of names survives a trip to the disk" {
+    let list: Vec<Followed> = [Followed { name: "example.com", every_s: 900, tidy: true, looked_s: 5 }, Followed { name: "k51x", every_s: 60, tidy: false, looked_s: 0 }]
+    assert read_followed(followed_text(list)) == list
+    // Damage costs a line, not the list, and nobody is asked every second.
+    let odd = read_followed("rubbish\nexample.com 1 - 0\na b c d\n")
+    assert odd.len() == 1 && odd[0].every_s == 60
+}
