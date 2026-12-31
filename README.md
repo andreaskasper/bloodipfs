@@ -91,12 +91,13 @@ And next to more programs, in a shorter run:
 | Add 10,000 files of 4 kB | 0.14 s | 1.0 s | — | 4.5 s | 3.5 s |
 | 4 kB blocks from the gateway | 154,000 /s | 10,600 /s | 12,600 /s | — | — |
 
-Asking the public DHT for the first provider of a CID, from a GitHub runner:
+Asking the public DHT for the first provider of a CID, from a GitHub runner,
+medians of five in two runs:
 
 | | bloodipfs | Kubo |
 | --- | ---: | ---: |
-| New repository, everything included | 0.33 s | 1.1 s |
-| Second time | 0.12 s, no daemon | 0.05 s, with its daemon running |
+| New repository, everything included | 0.3 – 0.6 s | 1.1 – 1.2 s |
+| Second time | 0.12 s, no daemon | 0.05 – 0.10 s, with its daemon running |
 
 Kubo's running daemon wins the last line: it keeps connections open, and this
 program starts from nothing each time. Kubo also does far more in general, which
