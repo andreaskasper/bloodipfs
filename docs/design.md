@@ -178,7 +178,18 @@ next one. An interrupted program takes its request back.
 
 The size of a raw file stands in its folder, so `ls -l` needs none of the files.
 Whoever reads a file in order gets the next 16 MiB in advance; a jump gets only the
-blocks it lands on. The workers are those of `fetch`. They hang up ten seconds after
+blocks it lands on.
+
+Whoever has the root of a site often lacks what lies deeper. Of the English
+Wikipedia, dozens of nodes have the start page, but a single article may be with two
+others. So the drive asks the providers of the root first. If a block does not come
+within a second, or all of them say no, the routers are asked who has that very
+block, and then the DHT. New sources join the ones that are connected. After two
+refusals, a block counts as rare, and everybody else is asked at the same time.
+`fetch` does the same. If nothing at all arrives for 30 seconds after that, the program that
+waits gets a read error.
+
+The workers are those of `fetch`. They hang up ten seconds after
 the last wish, and an idle drive has no connections.
 
 ## Sending without moving

@@ -100,7 +100,8 @@ jobs:
           time timeout 60 ls -l "$RUNNER_TEMP/m/docs.ipfs.tech"
           time timeout 60 head -c 300 "$RUNNER_TEMP/m/docs.ipfs.tech/index.html"
           time timeout 60 ls "$RUNNER_TEMP/m/en.wikipedia-on-ipfs.org"
-          time timeout 60 grep -o "<title>.*</title>" "$RUNNER_TEMP/m/en.wikipedia-on-ipfs.org/wiki/West_Coast_Swing" || true
+          # Other nodes have this than those with the start page.
+          time timeout 60 grep -o "<title>.*</title>" "$RUNNER_TEMP/m/en.wikipedia-on-ipfs.org/wiki/West_Coast_Swing"
           build/bloodipfs stat; kill %1; wait %1
       - name: Through the DHT alone
         env:

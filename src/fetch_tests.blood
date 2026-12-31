@@ -16,6 +16,8 @@ test "routing answers" {
     let got = parse_providers(body)
     assert got.web == ["https://a.example"]
     assert got.peers.len() == 1 && got.peers[0].host == "8.8.4.4" && got.peers[0].id == id
+    // The private one is left out, the other one is kept in case this one does not answer.
+    assert got.peers[0].more.len() == 1 && got.peers[0].more[0].host == "8.8.8.8"
     for junk in ["{}", "nonsense", r#"{"Providers":null}"#, r#"{"Providers":[1,{"Addrs":7,"ID":3}]}"#] {
         assert parse_providers(junk).web.len() == 0 && parse_providers(junk).peers.len() == 0
     }
@@ -32,4 +34,29 @@ test "peer addresses" {
     for host in ["10.0.0.1", "127.0.0.1", "192.168.1.1", "169.254.1.1", "::1", "fd00::1", "localhost", "nas.local"] {
         assert !PeerAddress { host: host.clone(), port: 1, id: "" }.is_public()
     }
+}
+
+test "who does not have a block is not asked again, and a rare one is asked for everywhere" {
+    let b = empty_board([])
+    b.widen(5)
+    let .Ok(c) = try parse_cid("bafkreifzjut3te7nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e") else { assert false; return }
+    b.ask_for(c)
+    b.ask_for(c)
+    assert b.open_ones(0).len() == 1 && b.open_ones(1).is_empty()
+    for i in 0..2 {
+        assert (b.take(i, 4, 0) ?? []).len() == 1
+        // Not yet: the first one may still deliver.
+        assert (b.take(4, 4, 1) ?? []).is_empty()
+        assert !b.settle(Reply { source: i, cid: c.copy_of(), status: 404, body: [] })
+    }
+    // Now everybody at once.
+    for i in 2..5 { assert (b.take(i, 4, 0) ?? []).len() == 1 }
+    for i in 2..4 { assert !b.settle(Reply { source: i, cid: c.copy_of(), status: 404, body: [] }) }
+    assert !b.settle(Reply { source: 4, cid: c.copy_of(), status: 0, body: [] })
+    assert b.stuck() is .Some((_, false))
+    b.again()
+    for i in 0..4 { assert (b.take(i, 4, 0) ?? []).is_empty() }
+    assert (b.take(4, 4, 0) ?? []).len() == 1
+    assert b.settle(Reply { source: 4, cid: c.copy_of(), status: 200, body: [] })
+    assert b.open_ones(0).is_empty()
 }

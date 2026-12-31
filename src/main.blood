@@ -1,7 +1,7 @@
 /// Finds the repository, runs a command and turns failures into messages.
 namespace bloodipfs
 
-pub const VERSION: str = "0.5.1"
+pub const VERSION: str = "0.5.2"
 
 priv fn repo_dir() -> str needs { std.sys.Env } fails { Usage } {
     if std.sys.Env.var("BLOODIPFS_PATH") is .Some(p) { if !p.is_empty() { return p } }

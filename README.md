@@ -211,6 +211,7 @@ bipfs mount /mnt/ipfs                      # all pins, by name
 bipfs mount /mnt/docs /ipns/docs.ipfs.tech # or one folder
 bipfs mount --fetch /mnt/ipfs              # or anything there is in IPFS
 ls /mnt/ipfs/docs.ipfs.tech
+firefox /mnt/ipfs/en.wikipedia-on-ipfs.org/wiki/West_Coast_Swing
 ```
 
 Every program can read the files then. Each block is checked against its hash

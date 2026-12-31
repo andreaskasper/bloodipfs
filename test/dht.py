@@ -41,6 +41,9 @@ class Kubo:
         cfg = f"{TMP}/kubo{i}/config"
         c = json.load(open(cfg))
         c["Addresses"].update(Swarm=[f"/ip4/127.0.0.1/tcp/{self.swarm}"], API=f"/ip4/127.0.0.1/tcp/{api}", Gateway=[])
+        if i >= 2:
+            # Nobody listens at the first of these.
+            c["Addresses"]["Announce"] = ["/ip4/127.0.0.1/tcp/1", f"/ip4/127.0.0.1/tcp/{self.swarm}"]
         c["Routing"] = {"Type": "dhtserver", "LoopbackAddressesOnLanDHT": True}
         c["Bootstrap"], c["Discovery"] = boot, {"MDNS": {"Enabled": False}}
         c.setdefault("AutoConf", {})["Enabled"] = False
@@ -120,7 +123,43 @@ try:
     assert ident in kubos[3]("routing", "findprovs", both).stdout.decode()
     ours(host, "announce", "--dht", "--remove", both)
 
+    # Every level is with somebody else, and only its own provider is known for it.
+    alone = dict(os.environ, IPFS_PATH=f"{TMP}/alone")
+    run(KUBO, "init", "--profile", "test", env=alone)
+    os.makedirs(f"{TMP}/spread/sub/deep")
+    leaf = rng.randbytes(700_000)
+    open(f"{TMP}/spread/sub/deep/leaf", "wb").write(leaf)
+    open(f"{TMP}/spread/top", "w").write("top")
+    spread = run(KUBO, "add", "-Q", "-r", "--cid-version=1", f"{TMP}/spread", env=alone).stdout.decode().strip()
+    for i, path in enumerate(["", "/top", "/sub", "/sub/deep", "/sub/deep/leaf"]):
+        part = run(KUBO, "resolve", "-r", f"/ipfs/{spread}{path}", env=alone).stdout.decode().strip().removeprefix("/ipfs/")
+        for c in [part] + run(KUBO, "refs", part, env=alone).stdout.decode().split() * (path == "/sub/deep/leaf"):
+            codec = "raw" if c.startswith("bafkrei") else "dag-pb"
+            kubos[i + 2]("block", "put", "--cid-codec", codec, data=run(KUBO, "block", "get", c, env=alone).stdout)
+            kubos[i + 2]("routing", "provide", c)
+    # Takes connections and never answers.
+    deaf = socket.create_server(("127.0.0.1", 0), backlog=50)
+    silent = f"http://127.0.0.1:{deaf.getsockname()[1]}"
+    lonely = dict(BIPFS_DHT="auto", BIPFS_ROUTERS="http://127.0.0.1:1", BIPFS_GATEWAYS=silent)
+    print("a folder that is spread over several nodes")
+    ours(node("lonely", **lonely), "fetch", spread)
+    assert ours(node("lonely", **lonely), "cat", f"{spread}/sub/deep/leaf").stdout == leaf
+
     if os.access("/dev/fuse", os.W_OK):
+        print("the same through the drive")
+        os.mkdir(TMP + "/mnt")
+        drive = subprocess.Popen([BIN, "mount", "--fetch", TMP + "/mnt"], env=node("walk", **lonely), stderr=subprocess.PIPE, text=True)
+        procs.append(drive)
+        assert "mounted" in drive.stderr.readline()
+        start = time.time()
+        assert open(f"{TMP}/mnt/{spread}/sub/deep/leaf", "rb").read() == leaf
+        took = time.time() - start
+        print(f"  {took:.2f} s")
+        assert took < 25, "a source that does not answer holds everything up"
+        drive.terminate()
+        assert drive.wait(10) == 0
+        os.rmdir(TMP + "/mnt")
+
         print("the drive asks the DHT when nobody else has it")
         os.mkdir(TMP + "/mnt")
         drive = subprocess.Popen([BIN, "mount", "--fetch", TMP + "/mnt"], env=dict(node("drive"), BIPFS_DHT="auto", BIPFS_ROUTERS="http://127.0.0.1:1", BIPFS_GATEWAYS="http://127.0.0.1:1"), stderr=subprocess.PIPE, text=True)

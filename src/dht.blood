@@ -427,7 +427,7 @@ priv fn Dht.walk(mut d: Dht, id: Identity, store: Store, goal: Goal, key: [u8]) 
                 for a in tcp_addresses(p.1) {
                     if !d.may_dial(a) { continue }
                     usable = true
-                    if !out.providers.any({ x => x.id == name }) { out.providers.push(PeerAddress { host: a.ip().text(), port: a.port(), id: name.clone(), trusted: d.lan }) }
+                    if out.providers.find_index({ x => x.id == name }) is .Some(k) { out.providers[k].also(a.ip().text(), a.port()) } else { out.providers.push(PeerAddress { host: a.ip().text(), port: a.port(), id: name.clone(), trusted: d.lan }) }
                 }
                 if !usable && p.1.len() == 0 && out.homeless.len() < 16 && !out.homeless.contains(p.0) { out.homeless.push(p.0.clone()) }
             }
@@ -560,10 +560,11 @@ pub fn Dht.providers(mut d: Dht, id: Identity, store: Store, c: Cid) -> Vec<Peer
         if out.len() >= 3 { break }
         let _ = d.search(id, store, .Closest, f.homeless[i])?
         if d.known.get_cloned(f.homeless[i]) is .Some(w) {
+            let who: Vec<PeerAddress> = []
             for a in d.contacts[w].addrs { if d.may_dial(a) {
-                out.push(PeerAddress { host: a.ip().text(), port: a.port(), id: base58(f.homeless[i]), trusted: d.lan })
-                break
+                if who.is_empty() { who.push(PeerAddress { host: a.ip().text(), port: a.port(), id: base58(f.homeless[i]), trusted: d.lan }) } else { who[0].also(a.ip().text(), a.port()) }
             } }
+            for p in move who { out.push(move p) }
         }
     }
     out

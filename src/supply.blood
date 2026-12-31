@@ -20,12 +20,50 @@ pub struct Supply { pub desk: std.sync.Mutex<Desk>, priv bell: std.sync.Channel<
 
 /// Why the workers came home.
 @derive(Copy, Eq)
-priv enum Homecoming { Stopped, Done, Deeper }
+priv enum Homecoming { Stopped, Done, Full }
 
 /// Connections stay open this long after the last wish.
 priv const REST_NS: u64 = 10_000_000_000
 /// More sources than this and the search starts afresh.
 priv const MANY: u64 = 40
+/// When nothing has arrived for so long, whoever has the missing blocks is looked for.
+priv const LATE_NS: u64 = 1_000_000_000
+/// And after this time without a single block, whatever is still missing counts as lost.
+priv const LOST_NS: u64 = 30_000_000_000
+/// How long routers may think about blocks that somebody waits for.
+priv const HELP_MS: u64 = 5_000
+/// Blocks to look for at the same time.
+priv const HELP_BLOCKS: u64 = 4
+
+/// Who can be asked, and what was done to find more of them. Whoever has a root often lacks
+/// something far below it, so blocks that do not come have their own providers looked up.
+priv struct Search {
+    sources: Vec<Origin>,
+    roots: Vec<Cid>,
+    /// What the routers were asked about, and the DHT.
+    asked: Vec<Cid>,
+    searched: Vec<Cid>,
+    /// Whether anything arrived since the search began.
+    lucky: bool,
+}
+
+priv fn new_search() -> Search { Search { sources: [], roots: [], asked: [], searched: [], lucky: false } }
+
+/// Where to look next.
+priv enum Help { Routers(Vec<Cid>), Dht(Cid) }
+
+/// What else can be done for these blocks.
+priv fn Search.next(q: Search, missing: [Cid], dht: DhtUse) -> Option<Help> {
+    if missing.len == 0 { return .None }
+    let unknown: Vec<Cid> = []
+    for c in missing { if unknown.len() < HELP_BLOCKS && !q.asked.contains(c) { unknown.push(c.copy_of()) } }
+    if unknown.len() > 0 { return .Some(.Routers(move unknown)) }
+    if dht is .Off { return .None }
+    for c in missing { if !q.searched.contains(c) { return .Some(.Dht(c.copy_of())) } }
+    // Some only announce the root of what they have.
+    for r in q.roots { if !q.searched.contains(r) { return .Some(.Dht(r.copy_of())) } }
+    .None
+}
 
 pub fn Supply.new() -> Supply {
     Supply { desk: std.sync.Mutex.new(Desk { wishes: [], names: [], arrived: [], failed: [], found: [] }), bell: std.sync.Channel.new(1) }
@@ -49,34 +87,20 @@ pub fn supplier(dir: str, s: Supply, from: Sources, names: NameSources, id: Iden
         return
     } }
     defer view.close()
-    let sources: Vec<Origin> = []
-    let roots: Vec<Cid> = []
-    // How many of the roots the DHT was asked about.
-    let searched: u64 = 0
+    let q = new_search()
     while (try s.bell.recv()).is_ok() {
         look_up_names(s, names)
         loop {
-            let fresh: Vec<Cid> = []
-            s.desk.with { mut d => for w in d.wishes { if !roots.contains(w.root) && !fresh.contains(w.root) { fresh.push(w.root.copy_of()) } } }
             let idle: bool = s.desk.with { mut d => d.wishes.is_empty() }
             if idle { break }
-            if sources.len() > MANY {
-                sources = []
-                roots = []
-                searched = 0
-            }
-            for r in fresh {
-                add_sources(mut sources, r, from, view, id)
-                roots.push(r.copy_of())
-            }
-            let deeper: bool = from.dht.mode is .Auto && searched < roots.len()
-            match deliver(s, sources, roots, id, view, names, deeper) {
+            if q.sources.len() > MANY { q = new_search() }
+            let fresh: Vec<Cid> = []
+            s.desk.with { mut d => for w in d.wishes { if !q.roots.contains(w.root) && !fresh.contains(w.root) { fresh.push(w.root.copy_of()) } } }
+            for r in fresh { q.add_root(r, from, view, id) }
+            match deliver(s, mut q, from, id, view, names) {
                 .Stopped => return,
                 .Done => {},
-                .Deeper => {
-                    for r in roots.view_of()[searched..] { ask_dht(mut sources, r, from, view, id) }
-                    searched = roots.len()
-                },
+                .Full => { q = new_search() },
             }
         }
     }
@@ -96,52 +120,72 @@ priv fn look_up_names(s: Supply, names: NameSources)
 }
 
 /// Adds everybody who claims to have `root`.
-priv fn add_sources(mut sources: Vec<Origin>, root: Cid, from: Sources, view: Store, id: Identity)
+priv fn Search.add_root(mut q: Search, root: Cid, from: Sources, view: Store, id: Identity)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup } {
-    add_peers(mut sources, from.peers)
+    q.roots.push(root.copy_of())
+    q.asked.push(root.copy_of())
+    add_peers(mut q.sources, from.peers)
     let known = find_providers(root, from.routers)
-    for b in known.web { if !sources.any({ s => s.base == b }) && sources.len() < 60 { sources.push(Origin { base: b.clone(), peer: .None }) } }
-    add_peers(mut sources, known.peers)
-    for g in from.gateways { if !sources.any({ s => s.base == g }) && sources.len() < 60 { sources.push(Origin { base: g.clone(), peer: .None }) } }
-    if from.dht.mode is .On || (from.dht.mode is .Auto && known.web.len() + known.peers.len() + from.peers.len() == 0) { ask_dht(mut sources, root, from, view, id) }
+    add_providers(mut q.sources, known)
+    for g in from.gateways { if !q.sources.any({ s => s.base == g }) && q.sources.len() < MAX_SOURCES { q.sources.push(Origin { base: g.clone(), peer: .None }) } }
+    if from.dht.mode is .On || (from.dht.mode is .Auto && known.web.len() + known.peers.len() + from.peers.len() == 0) { q.ask_dht(root, from, view, id) }
 }
 
-priv fn ask_dht(mut sources: Vec<Origin>, root: Cid, from: Sources, view: Store, id: Identity)
+priv fn Search.ask_dht(mut q: Search, c: Cid, from: Sources, view: Store, id: Identity)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.HostLookup } {
-    let more: Option<Vec<PeerAddress>> = try { .Some(dht_providers(view, from.dht, id, root)?) } catch { _ => .None }
-    if more is .Some(p) { add_peers(mut sources, p) }
+    q.searched.push(c.copy_of())
+    let more: Option<Vec<PeerAddress>> = try { .Some(dht_providers(view, from.dht, id, c)?) } catch { _ => .None }
+    if more is .Some(p) { add_peers(mut q.sources, p) }
 }
 
 /// Sends the workers out until nothing was wanted for a while, or until somebody wants something from
-/// another root. With `deeper`, they give up at the first trouble, so that more sources can be found.
-priv fn deliver(s: Supply, sources: Vec<Origin>, roots: Vec<Cid>, id: Identity, view: Store, names: NameSources, deeper: bool) -> Homecoming
+/// another root.
+priv fn deliver(s: Supply, mut q: Search, from: Sources, id: Identity, view: Store, names: NameSources) -> Homecoming
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, http.Client, http.HostLookup, std.tasks.Tasks } {
-    let board = std.sync.Mutex.new(empty_board(sources))
+    let board = std.sync.Mutex.new(empty_board([]))
     let answers: std.sync.Channel<Reply> = std.sync.Channel.new(1024)
-    let why: Homecoming = scope {
-        let crew = fork { std.tasks.for_n_unordered(sources.len(), 64, { i => worker(i, sources, id, view, board, answers) }) }
-        let r = hand_over(s, roots, board, answers, names, deeper)
-        board.with { mut b => b.finished = true }
-        std.sync.Channel.close(answers)
-        std.tasks.Task.cancel(move crew)
-        r
-    }
+    let why = send_out(s, mut q, 0, from, id, view, names, board, answers)
     std.sync.Channel.release(move answers)
     let b = std.sync.Mutex.into_inner(move board)
     // What was still open is wanted again by the next crew.
     s.desk.with { mut d =>
-        for w in b.waiting { d.wishes.push(Wish { root: roots[0].copy_of(), cid: w.cid.copy_of() }) }
-        for w in b.flying { d.wishes.push(Wish { root: roots[0].copy_of(), cid: w.cid.copy_of() }) }
+        for w in b.waiting { d.wishes.push(Wish { root: q.roots[0].copy_of(), cid: w.cid.copy_of() }) }
+        for w in b.flying { d.wishes.push(Wish { root: q.roots[0].copy_of(), cid: w.cid.copy_of() }) }
     }
     why
 }
 
-priv fn hand_over(s: Supply, roots: Vec<Cid>, board: std.sync.Mutex<Board>, answers: std.sync.Channel<Reply>, names: NameSources, deeper: bool) -> Homecoming
+/// Sends out a crew for all sources from `first` on. If more turn up later, they get another crew,
+/// while this one keeps its connections.
+priv fn send_out(s: Supply, mut q: Search, first: u64, from: Sources, id: Identity, view: Store, names: NameSources, board: std.sync.Mutex<Board>, answers: std.sync.Channel<Reply>) -> Homecoming
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, http.Client, http.HostLookup, std.tasks.Tasks } {
+    let team: Vec<Origin> = []
+    for o in q.sources.view_of()[first..] { team.push(Origin { base: o.base.clone(), peer: match o.peer { .Some(p) => .Some(p.copy_of()), .None => .None } }) }
+    let all: u64 = q.sources.len()
+    board.with { mut b => b.widen(all) }
+    scope {
+        let crew = fork { std.tasks.for_n_unordered(team.len(), 64, { i => worker(first + i, team[i], id, view, board, answers) }) }
+        let r: Option<Homecoming> = .None
+        while r is .None {
+            r = hand_over(s, mut q, from, id, view, board, answers, names)
+            if r is .None && q.sources.len() > all { r = .Some(send_out(s, mut q, all, from, id, view, names, board, answers)) }
+        }
+        board.with { mut b => b.finished = true }
+        std.sync.Channel.close(answers)
+        std.tasks.Task.cancel(move crew)
+        r.unwrap_or(.Done)
+    }
+}
+
+/// Passes on wishes and blocks. Returns nothing if there was a reason to look for more sources.
+priv fn hand_over(s: Supply, mut q: Search, from: Sources, id: Identity, view: Store, board: std.sync.Mutex<Board>, answers: std.sync.Channel<Reply>, names: NameSources) -> Option<Homecoming>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc, http.Client, http.HostLookup } {
     let last: u64 = std.sys.Clock.now()
     let again_at: u64 = 0
+    // When a block arrived, or the first of them was wanted.
+    let got: u64 = last
     loop {
-        if std.tasks.scope_cancelled() { return .Stopped }
+        if std.tasks.scope_cancelled() { return .Some(.Stopped) }
         let now: u64 = std.sys.Clock.now()
         let wishes: Vec<Wish> = []
         let asked: bool = false
@@ -152,11 +196,14 @@ priv fn hand_over(s: Supply, roots: Vec<Cid>, board: std.sync.Mutex<Board>, answ
         if asked { look_up_names(s, names) }
         if wishes.len() > 0 {
             last = now
-            if wishes.any({ w => !roots.contains(w.root) }) {
+            if wishes.any({ w => !q.roots.contains(w.root) }) {
                 s.desk.with { mut d => for w in wishes { d.wishes.push(Wish { root: w.root.copy_of(), cid: w.cid.copy_of() }) } }
-                return .Done
+                return .Some(.Done)
             }
-            board.with { mut b => for w in wishes { b.ask_for(w.cid) } }
+            board.with { mut b =>
+                if b.waiting.is_empty() && b.flying.is_empty() { got = now }
+                for w in wishes { b.ask_for(w.cid) }
+            }
         }
         let quiet: bool = true
         while answers.try_recv() is .Ok(a0) {
@@ -165,6 +212,8 @@ priv fn hand_over(s: Supply, roots: Vec<Cid>, board: std.sync.Mutex<Board>, answ
             last = now
             let fresh: bool = board.with { mut b => b.settle(a) }
             if !fresh { continue }
+            got = now
+            q.lucky = true
             if a.cid.digest() is .Some(d) {
                 let body: Vec<u8> = std.mem.replace(mut a.body, [])
                 s.desk.with { mut k => k.arrived.push((d, std.mem.replace(mut body, []))) }
@@ -172,20 +221,46 @@ priv fn hand_over(s: Supply, roots: Vec<Cid>, board: std.sync.Mutex<Board>, answ
         }
         if !quiet { continue }
         let stuck: Option<(str, bool)> = if now >= again_at { board.with { mut b => b.stuck() } } else { .None }
+        let missing: Vec<Cid> = []
+        if stuck is .Some(x) { if parse_cid_or_none(x.0) is .Some(c) { missing.push(move c) } }
+        else if now > got + LATE_NS { missing = board.with { mut b => b.open_ones(0) } }
+        if q.next(missing, from.dht.mode) is .Some(h) {
+            if q.sources.len() + 2 * MAX_PEERS > MAX_SOURCES {
+                // No room. A fresh start helps, unless this was one.
+                if q.lucky { return .Some(.Full) }
+            } else {
+                match h {
+                    .Routers(cids) => {
+                        for c in cids { q.asked.push(c.copy_of()) }
+                        add_providers(mut q.sources, find_all_providers(cids, from.routers, HELP_MS))
+                    },
+                    .Dht(c) => q.ask_dht(c, from, view, id),
+                }
+                return .None
+            }
+        }
+        if missing.len() > 0 && now > got + LOST_NS {
+            board.with { mut b =>
+                b.waiting.clear()
+                b.flying.clear()
+            }
+            s.desk.with { mut d => for c in missing { d.failed.push(c.copy_of()) } }
+            continue
+        }
         if stuck is .Some(x) {
-            if deeper { return .Deeper }
             if x.1 {
-                let c = parse_cid(x.0) catch { _ => continue }
-                board.with { mut b => b.waiting.retain({ w => w.cid != c }) }
-                s.desk.with { mut d => d.failed.push(c.copy_of()) }
+                for c in missing { board.with { mut b => b.waiting.retain({ w => w.cid != c }) } }
+                s.desk.with { mut d => for c in missing { d.failed.push(c.copy_of()) } }
                 continue
             }
-            // Everybody gets another chance in a second.
+            // Everybody who did not answer gets another chance in a second.
             if again_at > 0 { board.with { mut b => b.again() } }
             again_at = now + 1_000_000_000
         } else if now >= again_at { again_at = 0 }
         let done: bool = board.with { mut b => b.waiting.is_empty() && b.flying.is_empty() }
-        if done && now > last + REST_NS { return .Done }
+        if done && now > last + REST_NS { return .Some(.Done) }
         std.sys.Clock.sleep(std.time.Duration { ns: if now > last + 100_000_000 { 20_000_000 } else { 1_000_000 } })
     }
 }
+
+priv fn parse_cid_or_none(text: str) -> Option<Cid> { try { .Some(parse_cid(text)?) } catch { _ => .None } }
