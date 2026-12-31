@@ -36,14 +36,14 @@ priv struct Origin { base: str, peer: Option<PeerAddress> }
 
 /// A block that is wanted. `tried` has a bit for every source that could not
 /// deliver it, `by` one for every source that was asked.
-priv struct Want { cid: Cid, tried: u64, trouble: bool, round: u64, since: u64, copies: u64, by: u64 }
+pub struct Want { cid: Cid, tried: u64, trouble: bool, round: u64, since: u64, copies: u64, by: u64 }
 
 /// What a source has to say about one block: 200 with its bytes, 404 honestly not there, 0 trouble.
-priv struct Reply { source: u64, cid: Cid, status: u16, body: Vec<u8> }
+pub struct Reply { source: u64, cid: Cid, status: u16, body: Vec<u8> }
 
 /// The board on which wishes hang. Every source has a worker that takes from it what it can carry,
 /// so a fast source gets many and a slow one holds nobody up.
-priv struct Board {
+pub struct Board {
     waiting: Vec<Want>,
     flying: Vec<Want>,
     failures: Vec<u64>,
@@ -52,6 +52,16 @@ priv struct Board {
     /// The last trouble with a source.
     notes: Vec<str>,
     finished: bool,
+}
+
+priv fn empty_board(sources: Vec<Origin>) -> Board {
+    Board { waiting: [], flying: [], failures: Vec.filled(sources.len(), 0), dead: Vec.filled(sources.len(), false), notes: sources.map({ _ => "" }), finished: false }
+}
+
+/// Hangs up a wish, unless it is there.
+pub fn Board.ask_for(mut b: Board, c: Cid) {
+    if b.waiting.any({ w => w.cid == c }) || b.flying.any({ w => w.cid == c }) { return }
+    b.waiting.push(Want { cid: c.copy_of(), tried: 0, trouble: false, round: 1, since: 0, copies: 0, by: 0 })
 }
 
 priv fn Board.is_live(b: Board, i: u64) -> bool { !b.dead[i] && b.failures[i] < PATIENCE }
@@ -90,7 +100,7 @@ priv fn Board.take(mut b: Board, i: u64, most: u64, now: u64) -> Option<Vec<Cid>
 }
 
 /// Takes in an answer. Returns whether it brought a block that was still missing.
-priv fn Board.settle(mut b: Board, a: Reply) -> bool {
+pub fn Board.settle(mut b: Board, a: Reply) -> bool {
     if a.status == 0u16 { b.failures[a.source] += 1 } else { b.failures[a.source] = 0 }
     let at: u64 = b.flying.len()
     for k in 0..b.flying.len() { if b.flying[k].cid == a.cid { at = k } }
@@ -111,7 +121,7 @@ priv fn Board.settle(mut b: Board, a: Reply) -> bool {
 
 /// Looks for a block that nobody is left for. If one had trouble rather than nothing, everybody gets
 /// another chance after a pause; otherwise the block's name comes back.
-priv fn Board.stuck(mut b: Board) -> Option<(str, bool)> {
+pub fn Board.stuck(mut b: Board) -> Option<(str, bool)> {
     let live: u64 = 0
     for i in 0..b.failures.len() { if b.is_live(i) { live |= 1 << i } }
     for k in 0..b.waiting.len() {
@@ -123,7 +133,7 @@ priv fn Board.stuck(mut b: Board) -> Option<(str, bool)> {
     .None
 }
 
-priv fn Board.again(mut b: Board) {
+pub fn Board.again(mut b: Board) {
     for i in 0..b.failures.len() { b.failures[i] = 0 }
     for k in 0..b.waiting.len() {
         b.waiting[k].tried = 0
@@ -270,30 +280,46 @@ priv fn web_worker(i: u64, base: str, board: std.sync.Mutex<Board>, answers: std
 /// Serves one peer until the work is done or the peer turns out to be of no use.
 priv fn peer_worker(i: u64, address: PeerAddress, id: Identity, store: Store, board: std.sync.Mutex<Board>, answers: std.sync.Channel<Reply>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    // Asked for and not yet here.
+    let open: Vec<Cid> = []
     let what: str = try {
         let l = PeerLink.dial(address, id, store)?
         defer l.close()
+        let heard: u64 = std.sys.Clock.now()
         loop {
-            let .Some(cids) = board.with { mut b => b.take(i, IN_FLIGHT, std.sys.Clock.now()) } else { break }
-            if cids.is_empty() {
-                // Kept busy, so that the peer does not take us for gone.
-                l.idle(id, store)?
-                continue
+            // More is asked for before everything has arrived, so that the line is never idle.
+            if open.len() <= IN_FLIGHT / 2 {
+                let .Some(cids) = board.with { mut b => b.take(i, IN_FLIGHT - open.len(), std.sys.Clock.now()) } else { break }
+                if !cids.is_empty() {
+                    if open.is_empty() { heard = std.sys.Clock.now() }
+                    l.want(cids)?
+                    for c in move cids { open.push(move c) }
+                }
             }
-            let got = l.ask(id, store, cids) catch { Corrupt { what } => {
-                for c in cids { if answers.send(Reply { source: i, cid: c.copy_of(), status: 0, body: [] }).is_err() { break } }
-                fail Corrupt { what: what.clone() }
-            } }
-            let here: Vec<bool> = Vec.filled(cids.len(), false)
-            for g in move got {
-                let (at, body) = move g
-                here[at] = true
-                if answers.send(Reply { source: i, cid: cids[at].copy_of(), status: 200, body: move body }).is_err() { break }
+            // Also when there is nothing to do, so that the peer does not take us for gone.
+            let came = l.turn(id, store, if open.is_empty() { 5_000_000 } else { 20_000_000 })?
+            let now: u64 = std.sys.Clock.now()
+            if came.len() > 0 { heard = now } else if open.len() > 0 && now > heard + PATIENCE_NS { fail Corrupt { what: "it does not answer" } }
+            for a in move came {
+                match move a {
+                    // The hash says which wish this is. Anything else was not asked for.
+                    .Block(data) => {
+                        let d = digest_of(data)
+                        let .Some(k) = open.find_index({ c => c.digest() == .Some(d) }) else { continue }
+                        let c = open.swap_remove(k) catch { _ => continue }
+                        if answers.send(Reply { source: i, cid: move c, status: 200, body: move data }).is_err() { return }
+                    },
+                    .DontHave(c) => {
+                        let .Some(k) = open.find_index({ o => o.digest() == c.digest() }) else { continue }
+                        let c = open.swap_remove(k) catch { _ => continue }
+                        if answers.send(Reply { source: i, cid: move c, status: 404, body: [] }).is_err() { return }
+                    },
+                }
             }
-            for k in 0..cids.len() { if !here[k] { if answers.send(Reply { source: i, cid: cids[k].copy_of(), status: 404, body: [] }).is_err() { break } } }
         }
         ""
     } catch { Corrupt { what } => what.clone() }
+    if !what.is_empty() { for c in open { if answers.send(Reply { source: i, cid: c.copy_of(), status: 0, body: [] }).is_err() { return } } }
     if !what.is_empty() { board.with { mut b =>
         b.dead[i] = true
         b.notes[i] = what.clone()
@@ -397,9 +423,7 @@ priv fn try_collect(mut store: Store, root: Cid, sources: [Origin], board: std.s
 /// Sends the workers out once. Returns what went wrong, if anything.
 priv fn one_pass(mut store: Store, view: Store, id: Identity, root: Cid, sources: Vec<Origin>, mut count: (u64, u64), say: |u64, u64| -> ()) -> Option<str>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup, std.tasks.Tasks } {
-    let board = std.sync.Mutex.new(Board {
-        waiting: [], flying: [], failures: Vec.filled(sources.len(), 0), dead: Vec.filled(sources.len(), false), notes: sources.map({ _ => "" }), finished: false,
-    })
+    let board = std.sync.Mutex.new(empty_board(sources))
     let answers: std.sync.Channel<Reply> = std.sync.Channel.new(1024)
     let trouble: Option<str> = scope {
         let crew = fork { std.tasks.for_n_unordered(sources.len(), 64, { i => worker(i, sources, id, view, board, answers) }) }

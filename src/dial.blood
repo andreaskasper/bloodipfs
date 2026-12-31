@@ -39,7 +39,7 @@ pub fn PeerAddress.is_public(a: PeerAddress) -> bool {
     !http.is_private(ip.text())
 }
 
-priv const PATIENCE_NS: u64 = 10_000_000_000
+pub const PATIENCE_NS: u64 = 10_000_000_000
 
 pub struct PeerLink { priv fd: i32, priv poll: std.sys.Poller, priv peer: Peer }
 
@@ -123,32 +123,12 @@ priv fn PeerLink.exchange(mut l: PeerLink, id: Identity, store: Store, until: u6
     }
 }
 
-/// Keeps the connection alive for a moment without asking for anything.
-pub fn PeerLink.idle(mut l: PeerLink, id: Identity, store: Store) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Corrupt } {
-    l.exchange(id, store, std.sys.Clock.now() + 5_000_000)?
-}
+/// Asks for blocks. They come in any order, or not at all.
+pub fn PeerLink.want(mut l: PeerLink, cids: [Cid]) fails { Corrupt } { l.peer.want(cids)? }
 
-/// Asks for all of `cids` and returns what came, checked, with its place in the list. The peer may
-/// think for a while, but not without delivering anything.
-pub fn PeerLink.ask(mut l: PeerLink, id: Identity, store: Store, cids: [Cid]) -> Vec<(u64, Vec<u8>)>
+/// Waits for at most `wait_ns` and returns what came, unchecked.
+pub fn PeerLink.turn(mut l: PeerLink, id: Identity, store: Store, wait_ns: u64) -> Vec<Arrival>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Corrupt } {
-    l.peer.want(cids)?
-    let open: Map<Digest, u64> = Map.new()
-    for i in 0..cids.len { if cids[i].digest() is .Some(d) { open.insert(d, i) } }
-    let got: Vec<(u64, Vec<u8>)> = []
-    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
-    while open.len() > 0 {
-        l.exchange(id, store, until)?
-        if l.peer.arrived.len() == 0 { continue }
-        until = std.sys.Clock.now() + PATIENCE_NS
-        let arrived: Vec<Arrival> = std.mem.replace(mut l.peer.arrived, [])
-        for a in move arrived {
-            match move a {
-                // The hash says which wish this is. Anything else was not asked for.
-                .Block(data) => if open.remove(digest_of(data)) is .Some(i) { got.push((i, move data)) },
-                .DontHave(c) => if c.digest() is .Some(d) { let _ = open.remove(d) },
-            }
-        }
-    }
-    got
+    l.exchange(id, store, std.sys.Clock.now() + wait_ns)?
+    std.mem.replace(mut l.peer.arrived, [])
 }

@@ -404,6 +404,45 @@ pub fn FileReader.next(mut r: FileReader, s: Store) -> Option<Piece> needs { std
     .None
 }
 
+/// Blocks of a file between `from` and `to` that are not here, as far as the ones that are here tell.
+pub fn missing_pieces(s: Store, c: Cid, from: u64, to: u64, most: u64) -> Vec<Cid> needs { std.sys.Fs } {
+    let out: Vec<Cid> = []
+    let todo: Vec<(Cid, u64)> = [(c.copy_of(), 0)]
+    while out.len() < most && (try todo.pop()).ok() is .Some(t) {
+        if t.0.digest() is .Some(d) { if s.find(d) is .None { out.push(t.0.copy_of()); continue } }
+        if t.0.codec != DAG_PB { continue }
+        let block = s.need(t.0) catch { _ => continue }
+        let node = decode_node(block) catch { _ => continue }
+        let u = decode_unixfs(node.data) catch { _ => continue }
+        if u.blocks.len() != node.links.len() { continue }
+        let ends: Vec<u64> = []
+        let at: u64 = std.u64.saturating_add(t.1, u.data.len())
+        for b in u.blocks {
+            at = std.u64.saturating_add(at, b)
+            ends.push(at)
+        }
+        for k in 0..ends.len() {
+            let i: u64 = ends.len() - 1 - k
+            let start: u64 = ends[i] - std.num.min<u64>(u.blocks[i], ends[i])
+            if start < to && ends[i] > from { todo.push((node.links[i].cid.copy_of(), start)) }
+        }
+    }
+    out
+}
+
+/// Parts of a large folder that are not here, as far as the ones that are here tell.
+pub fn missing_shards(s: Store, c: Cid, most: u64) -> Vec<Cid> needs { std.sys.Fs } {
+    let out: Vec<Cid> = []
+    let todo: Vec<Cid> = [c.copy_of()]
+    while out.len() < most && (try todo.pop()).ok() is .Some(t) {
+        if !s.has(t) { out.push(move t); continue }
+        let block = s.need(t) catch { _ => continue }
+        let thing = thing_of(t, block) catch { _ => continue }
+        if thing is .Folder { node, fanout } { if fanout > 0 { for l in node.links { if l.name.len() == shard_prefix_len(fanout) { todo.push(l.cid.copy_of()) } } } }
+    }
+    out
+}
+
 /// The part of `data`, which starts at `start` in the file, that lies between `from` and `to`.
 priv fn cut(data: [u8], start: u64, from: u64, to: u64) -> Option<std.bytes.Bytes> {
     let a: u64 = std.num.max<u64>(from, start)

@@ -26,7 +26,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let dir = repo_dir()?
     // Reading from a repository that is not there is an error, writing to it creates it.
-    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "find" || cmd == "id" || cmd == "key" { init_repo(dir)? }
+    if cmd == "init" || cmd == "add" || cmd == "car" || cmd == "serve" || cmd == "fetch" || cmd == "find" || cmd == "id" || cmd == "key" || (cmd == "mount" && rest.contains("--fetch")) { init_repo(dir)? }
     let store = Store.open(dir)?
     defer store.close()
     match cmd {
@@ -43,7 +43,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         "fetch" => cmd_fetch(mut store, rest, sources()?, name_sources()?, load_identity(dir)?)?,
         "publish" => cmd_publish(mut store, rest, name_sources()?)?,
         "key" => cmd_key(store, rest)?,
-        "mount" => cmd_mount(mut store, rest)?,
+        "mount" => cmd_mount(mut store, rest, sources()?, name_sources()?)?,
         "find" => cmd_find(store, rest, sources()?, load_identity(dir)?)?,
         "announce" if rest.contains("--dht") => {
             rest.retain({ x => x != "--dht" })

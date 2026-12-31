@@ -15,13 +15,16 @@ priv const OP_INIT: u32 = 26
 priv const OP_OPENDIR: u32 = 27
 priv const OP_READDIR: u32 = 28
 priv const OP_RELEASEDIR: u32 = 29
-priv const OP_INTERRUPT: u32 = 36
+pub const OP_INTERRUPT: u32 = 36
 priv const OP_DESTROY: u32 = 38
 priv const OP_BATCH_FORGET: u32 = 42
 priv const OP_READDIRPLUS: u32 = 44
 
 priv const ENOENT: i32 = 2
-priv const EIO: i32 = 5
+pub const EINTR: i32 = 4
+pub const EIO: i32 = 5
+/// Used inside only: the answer has to wait for a name.
+priv const LATER: i32 = 11
 priv const ENOTDIR: i32 = 20
 priv const EISDIR: i32 = 21
 priv const EINVAL: i32 = 22
@@ -36,13 +39,20 @@ priv const SHORT_S: u64 = 1
 pub const FUSE_BUFFER: u64 = 1_048_576 + 4_096
 /// Checked blocks at hand, so that small reads do not hash the same block again and again.
 priv const CACHED: u64 = 32
+/// How far ahead of a reader blocks are fetched, in bytes and at most in blocks.
+priv const AHEAD: u64 = 16_777_216
+priv const AHEAD_BLOCKS: u64 = 64
+/// How long an answer about a name counts.
+priv const NAME_NS: u64 = 300_000_000_000
 
 @derive(Copy, Eq)
 priv enum Sort { Pins, Folder, File, Link }
 
-priv struct Inode { cid: Cid, sort: Sort, size: u64, parent: u64, name: Vec<u8>, lookups: u64, gen: u64, used: bool }
+priv struct Inode { cid: Cid, sort: Sort, size: u64, parent: u64, name: Vec<u8>, lookups: u64, gen: u64, used: bool,
+    /// Where the last read ended.
+    next: u64 }
 
-priv struct Entry { name: Vec<u8>, cid: Cid }
+priv struct Entry { name: Vec<u8>, cid: Cid, size: u64 }
 
 /// An open folder: its entries as they were when it was opened.
 priv struct Handle { entries: Vec<Entry>, used: bool }
@@ -61,22 +71,37 @@ pub struct Mount {
     uid: u32,
     gid: u32,
     pub over: bool,
+    /// Whether somebody can get what is missing.
+    pub fetching: bool,
+    /// What the last request waits for: a block, or what a name stands for.
+    pub missing: Option<Cid>,
+    pub unknown: Option<str>,
+    /// The root folder of what is missing, and blocks that will be wanted soon.
+    pub from: Cid,
+    pub soon: Vec<Cid>,
+    /// Sizes of raw blocks that are not here, as their folders give them.
+    sizes: Map<Digest, u64>,
+    /// Names in the root folder that are no pins, what they stand for, and until when.
+    names: Vec<(str, Option<Cid>, u64)>,
 }
 
 /// A filesystem whose root is `root`, or a folder with all pins if there is none.
 pub fn Mount.new(root: Option<Cid>, uid: u32, gid: u32) -> Mount needs { std.sys.Random } fails { std.os.Errno } {
-    let top = Inode { cid: Cid.of(RAW, digest_of(b"")), sort: .Pins, size: 0, parent: 1, name: [], lookups: 1, gen: 0, used: true }
+    let top = Inode { cid: Cid.of(RAW, digest_of(b"")), sort: .Pins, size: 0, parent: 1, name: [], lookups: 1, gen: 0, used: true, next: 0 }
     if root is .Some(c) {
         top.cid = c.copy_of()
         top.sort = .Folder
     }
-    Mount { nodes: [move top], free: [], known: std.SecureMap.with_key(std.crypto.SipKey.random()?), handles: [], cache: [], clock: 0, uid, gid, over: false }
+    Mount { nodes: [move top], free: [], known: std.SecureMap.with_key(std.crypto.SipKey.random()?), handles: [], cache: [], clock: 0, uid, gid, over: false, fetching: false, missing: .None, unknown: .None, from: Cid.of(RAW, digest_of(b"")), soon: [], sizes: Map.new(), names: [] }
 }
 
 priv fn u32_at(b: [u8], at: u64) -> u32 {
     if at + 4 > b.len { return 0 }
     b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
 }
+
+/// A number in a request.
+pub fn u64_from(b: [u8], at: u64) -> u64 { u64_at(b, at) }
 
 priv fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at).to_u64() | (u32_at(b, at + 4).to_u64() << 32) }
 
@@ -91,6 +116,9 @@ pub fn Mount.answer(mut m: Mount, store: Store, req: [u8]) -> std.bytes.Bytes ne
     let node: u64 = u64_at(req, 16)
     let body: [u8] = req[40..]
     out.push_bytes([0u8; 16])
+    m.missing = .None
+    m.unknown = .None
+    m.soon = []
     if op == OP_FORGET || op == OP_BATCH_FORGET || op == OP_INTERRUPT {
         if op == OP_FORGET { m.forget(node, u64_at(body, 0)) }
         if op == OP_BATCH_FORGET {
@@ -106,7 +134,13 @@ pub fn Mount.answer(mut m: Mount, store: Store, req: [u8]) -> std.bytes.Bytes ne
     } catch {
         Refused { code } => code,
         BadPath { .. } => ENOENT,
-        NotHere { .. } => EIO,
+        NotHere { cid } => {
+            if m.fetching {
+                m.missing = (try parse_cid(cid)).ok()
+                m.from = m.origin_of(node)
+            }
+            EIO
+        },
         Corrupt { .. } => EIO,
         RepoError { .. } => EIO,
         std.sys.IoError { .. } => EIO,
@@ -175,6 +209,11 @@ priv fn Mount.act(mut m: Mount, store: Store, op: u32, node: u64, body: [u8], mu
             if !is_folder { fail Refused { code: ENOTDIR } }
             let name: [u8] = body[0..std.bytes.find_byte(body, 0, body.len, 0u8)]
             let c = m.find(store, i, name)?
+            // The folder knows how long it is, so the file itself can wait.
+            if m.fetching && !(sort is .Pins) && c.codec == RAW && !store.has(c) {
+                let all: Vec<Entry> = m.entries(store, i) catch { _ => [] }
+                m.learn(store, all)
+            }
             m.push_entry_out(store, node, name, c, mut out)?
         },
         3u32 => {
@@ -199,7 +238,9 @@ priv fn Mount.act(mut m: Mount, store: Store, op: u32, node: u64, body: [u8], mu
         18u32 => {},
         27u32 => {
             if !is_folder { fail Refused { code: ENOTDIR } }
+            if m.fetching && !(sort is .Pins) { m.soon = missing_shards(store, m.nodes[i].cid, AHEAD_BLOCKS) }
             let entries = m.entries(store, i)?
+            if m.fetching { m.learn(store, entries) }
             let h: u64 = m.handles.len()
             for k in 0..m.handles.len() { if !m.handles[k].used { h = k } }
             if h == m.handles.len() { m.handles.push(Handle { entries: move entries, used: true }) } else { m.handles[h] = Handle { entries: move entries, used: true } }
@@ -231,34 +272,45 @@ priv fn Mount.entries(m: Mount, store: Store, i: u64) -> Vec<Entry> needs { std.
             let label = pin_label(p)
             // Two pins with the same name: the later one is called by its CID.
             if out.any({ e => std.bytes.eq(e.name, std.bytes.of_str(label)) }) { label = p.cid.text() }
-            out.push(Entry { name: std.bytes.of_str(label), cid: p.cid.copy_of() })
+            out.push(Entry { name: std.bytes.of_str(label), cid: p.cid.copy_of(), size: 0 })
         }
         return out
     }
     // Names that a path cannot hold stay out of sight.
-    for l in listing(store, m.nodes[i].cid)? { if is_safe_name(l.name) && l.name.len() < 256 { out.push(Entry { name: l.name.clone(), cid: l.cid.copy_of() }) } }
+    for l in listing(store, m.nodes[i].cid)? { if is_safe_name(l.name) && l.name.len() < 256 { out.push(Entry { name: l.name.clone(), cid: l.cid.copy_of(), size: l.size }) } }
     out
 }
 
 /// The CID behind a name in the folder with index `i`.
-priv fn Mount.find(m: Mount, store: Store, i: u64, name: [u8]) -> Cid needs { std.sys.Fs } fails { Refused, NotHere, Corrupt, RepoError, std.sys.IoError, BadPath } {
+priv fn Mount.find(mut m: Mount, store: Store, i: u64, name: [u8]) -> Cid needs { std.sys.Fs } fails { Refused, NotHere, Corrupt, RepoError, std.sys.IoError, BadPath } {
     if !(m.nodes[i].sort is .Pins) {
         let opened: Vec<Cid> = []
         return step(store, m.nodes[i].cid, name, mut opened)?
     }
     for e in m.entries(store, i)? { if std.bytes.eq(e.name, name) { return e.cid.copy_of() } }
+    if m.fetching {
+        let text: str = std.text.from_utf8_lossy(name)
+        for n in m.names { if n.0 == text { match n.1 { .Some(c) => return c.copy_of(), .None => fail Refused { code: ENOENT } } } }
+        if name_key(text) is .Some(_) || (is_domain(text) && !text.starts_with(".")) {
+            m.unknown = .Some(text)
+            fail Refused { code: LATER }
+        }
+    }
     // Any CID works, pinned or not, as long as it is here.
     let c = parse_cid(std.text.from_utf8_lossy(name)) catch { _ => fail Refused { code: ENOENT } }
-    if !store.has(c) { fail Refused { code: ENOENT } }
+    if !store.has(c) && !(m.fetching && (c.codec == RAW || c.codec == DAG_PB)) { fail Refused { code: ENOENT } }
     c
 }
 
 /// What a CID looks like as a file.
-priv fn sort_of(store: Store, c: Cid) -> (Sort, u64) needs { std.sys.Fs } fails { NotHere, Corrupt, RepoError, std.sys.IoError } {
+priv fn Mount.sort_of(m: Mount, store: Store, c: Cid) -> (Sort, u64) needs { std.sys.Fs } fails { NotHere, Corrupt, RepoError, std.sys.IoError } {
     if c.codec == RAW {
         // Saves reading a whole leaf for its length.
         if c.digest() is .Some(d) {
-            let .Some(p) = store.find(d) else { fail NotHere { cid: c.text() } }
+            let .Some(p) = store.find(d) else {
+                if m.sizes.get_cloned(d) is .Some(n) { return (.File, n) }
+                fail NotHere { cid: c.text() }
+            }
             return (.File, p.len.to_u64())
         }
     }
@@ -272,6 +324,47 @@ priv fn sort_of(store: Store, c: Cid) -> (Sort, u64) needs { std.sys.Fs } fails 
     }
 }
 
+/// The CID in the root folder below which an inode lies.
+pub fn Mount.origin_of(m: Mount, node: u64) -> Cid {
+    let i: u64 = std.num.clamp<u64>(node, 1, m.nodes.len()) - 1
+    // No folder is this deep.
+    for _ in 0..4_096 {
+        let up: u64 = m.nodes[i].parent
+        if i == 0 || up <= 1 || up > m.nodes.len() { break }
+        i = up - 1
+    }
+    if m.nodes[0].sort is .Pins { m.nodes[i].cid.copy_of() } else { m.nodes[0].cid.copy_of() }
+}
+
+/// Remembers how long files are that are not here, and asks for the small blocks that say it of others.
+priv fn Mount.learn(mut m: Mount, store: Store, entries: Vec<Entry>) {
+    if m.sizes.len() > 100_000 { m.sizes = Map.new() }
+    for e in entries {
+        if store.has(e.cid) { continue }
+        if e.cid.codec == RAW { if e.cid.digest() is .Some(d) { m.sizes.insert(d, e.size) } }
+        else if m.soon.len() < AHEAD_BLOCKS { m.soon.push(e.cid.copy_of()) }
+    }
+}
+
+/// Takes in what a name stands for.
+pub fn Mount.name_found(mut m: Mount, name: str, c: Option<Cid>, now: u64) {
+    m.names.retain({ n => n.0 != name && n.2 > now })
+    m.names.push((name.clone(), match c { .Some(x) => .Some(x.copy_of()), .None => .None }, now + NAME_NS))
+}
+
+/// An answer that is nothing but an errno.
+pub fn refusal(req: [u8], code: i32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_le(16u32)
+    out.push_u32_le((4_294_967_296u64 - code.to_u64()).to_u32())
+    out.push_u64_le(u64_at(req, 8))
+    out
+}
+
+/// The number of a request, and of the one an interruption is about.
+pub fn request_number(req: [u8]) -> u64 { u64_at(req, 8) }
+pub fn interrupted(req: [u8]) -> Option<u64> { if u32_at(req, 4) == OP_INTERRUPT { .Some(u64_at(req, 40)) } else { .None } }
+
 /// Finds or makes the inode for an entry and counts one lookup.
 priv fn Mount.meet(mut m: Mount, store: Store, parent: u64, name: [u8], c: Cid) -> u64 needs { std.sys.Fs } fails { NotHere, Corrupt, RepoError, std.sys.IoError } {
     let key: Vec<u8> = []
@@ -283,9 +376,9 @@ priv fn Mount.meet(mut m: Mount, store: Store, parent: u64, name: [u8], c: Cid) 
             return i
         }
     }
-    let (sort, size) = sort_of(store, c)?
+    let (sort, size) = m.sort_of(store, c)?
     let i: u64 = m.nodes.len()
-    let one = Inode { cid: c.copy_of(), sort, size, parent, name: name.to_vec(), lookups: 1, gen: 0, used: true }
+    let one = Inode { cid: c.copy_of(), sort, size, parent, name: name.to_vec(), lookups: 1, gen: 0, used: true, next: 0 }
     if (try m.free.pop()).ok() is .Some(k) {
         i = k
         one.gen = m.nodes[k].gen + 1
@@ -383,6 +476,8 @@ priv fn Mount.read(mut m: Mount, store: Store, i: u64, at: u64, len: u64, mut ou
     if at >= size { return }
     let to: u64 = at + std.num.min<u64>(std.num.min<u64>(len, FUSE_BUFFER), size - at)
     let c = m.nodes[i].cid.copy_of()
+    // Somebody who reads on from where the last read ended will want what follows.
+    if m.fetching && at == m.nodes[i].next && (at == 0 || at >> 20 != to >> 20) { m.soon = missing_pieces(store, c, at, std.num.min<u64>(size, to + AHEAD), AHEAD_BLOCKS) }
     if c.codec != RAW && c.codec != DAG_PB {
         let whole = store.need(c)?
         out.push_bytes(whole.view_range(at, to))
@@ -398,6 +493,7 @@ priv fn Mount.read(mut m: Mount, store: Store, i: u64, at: u64, len: u64, mut ou
             },
         }
     }
+    m.nodes[i].next = to
 }
 
 /// Where a checked block is in the cache, after getting it there if necessary.
