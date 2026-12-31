@@ -1,0 +1,38 @@
+namespace bloodipfs
+
+priv const HELLO: str = "bafkreicysg23kiwv34eg2d7qweipxwosdo2py4ldv42nbauguluen5v6am"
+
+priv fn way(host: str, path: str) -> str {
+    let c = parse_cid(HELLO) catch { _ => return "?" }
+    let names: Vec<(str, Cid)> = [("my-site.example.org", move c)]
+    match route(["gw.test"], names, host, b"https", path, b"", false) {
+        .Plain => "plain", .Serve { root, name } => "${root.text()} $name", .Redirect { to } => to, .Refuse { status, what } => "$status $what",
+    }
+}
+
+test "domains fold into one label and back" {
+    assert inline_domain("en.wikipedia-on-ipfs.org") == "en-wikipedia--on--ipfs-org"
+    for d in ["a.b", "my-site.example.org", "a--b.c", "x-.y"] { assert unfold_domain(inline_domain(d)) == d }
+}
+
+test "requests find their subdomain" {
+    assert way("gw.test:8080", "/ipfs/$HELLO/a%20b?") == "https://$HELLO.ipfs.gw.test:8080/a%20b?"
+    assert way("GW.test", "/ipfs/$HELLO") == "https://$HELLO.ipfs.gw.test/"
+    assert way("$HELLO.ipfs.gw.test", "/x") == "$HELLO "
+    assert way("$HELLO.ipfs.localhost:8080", "/") == "$HELLO "
+    assert way("gw.test", "/ipns/my-site.example.org/x") == "https://my--site-example-org.ipns.gw.test/x"
+    assert way("my--site-example-org.ipns.gw.test", "/") == "$HELLO my-site.example.org"
+    assert way("my-site.example.org.ipns.gw.test", "/") == "$HELLO my-site.example.org"
+}
+
+test "strange hosts and paths lead nowhere else" {
+    assert way("localhost", "/ipfs/$HELLO") == "plain"
+    assert way("other.test", "/ipfs/$HELLO") == "plain"
+    assert way("evil\".gw.test", "/") == "plain"
+    assert way("gw.test", "/health") == "plain"
+    assert way("gw.test", "/ipfs/QmNo").starts_with("400 invalid path \"/ipfs/QmNo\"")
+    assert way("nothing.ipfs.gw.test", "/").starts_with("400")
+    assert way("nobody-example-org.ipns.gw.test", "/").starts_with("404")
+    // No line break gets into a header.
+    assert way("gw.test", "/ipfs/$HELLO/a\r\nSet-Cookie: x") == "https://$HELLO.ipfs.gw.test/a%0D%0ASet-Cookie:%20x"
+}

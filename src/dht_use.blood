@@ -111,7 +111,7 @@ pub fn cmd_announce_dht(mut store: Store, args: [str], id: Identity, o: DhtOptio
     if id.addresses.is_empty() { fail Usage { what: "announce --dht needs BIPFS_PUBLIC_SWARM, the address under which other nodes reach this one, like /ip4/203.0.113.7/tcp/4001" } }
     let roots: Vec<Cid> = []
     for t in a.rest { roots.push(target(store, t)?) }
-    if roots.is_empty() { for p in store.pins()? { roots.push(p.cid.copy_of()) } }
+    if roots.is_empty() { for p in store.pins()? { if !roots.contains(p.cid) { roots.push(p.cid.copy_of()) } } }
     let d = Dht.open(store.dir, o)?
     defer d.close()
     let failed: u64 = 0

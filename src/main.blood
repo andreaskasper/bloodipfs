@@ -117,7 +117,7 @@ priv fn cmd_serve(mut store: Store, names: NameSources)
     }
     let options = NodeOptions {
         gateway: address("BIPFS_GATEWAY", "127.0.0.1:8080")?, swarm: address("BIPFS_SWARM", "127.0.0.1:4001")?, trustless: setting("BIPFS_TRUSTLESS", "0") == "1", max_conns: max,
-        max_peers: peers, threads,
+        max_peers: peers, threads, subdomains: urls("BIPFS_SUBDOMAINS", "").map({ d => std.text.ascii_lower_str(d) }),
     }
     let id = load_identity(store.dir)?
     id.addresses = public_swarm()?

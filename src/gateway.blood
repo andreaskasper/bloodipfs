@@ -5,6 +5,8 @@ namespace bloodipfs
 pub struct GatewayOptions {
     /// Only raw blocks and CARs. Nothing a browser would render.
     pub trustless: bool = false,
+    /// Domains that give every CID a subdomain of its own.
+    pub subdomains: Vec<str> = [],
 }
 
 /// What follows the head of an answer.
@@ -220,20 +222,35 @@ pub fn respond(mut g: Gateway, store: Store, tallies: std.sync.Mutex<Vec<Tally>>
         return .Done
     }
     // A request for a domain whose content is here gets that and nothing else, like on any web server.
-    let host: [u8] = slice_of(buf, req.host)
-    let site: Option<Cid> = if g.names.is_empty() { .None } else { g.named(host[0..std.bytes.find_byte(host, 0, host.len, ':')]) }
+    let host: [u8] = slice_of(buf, if req.outer_host.len > 0u32 { req.outer_host } else { req.host })
+    let bare: [u8] = host[0..std.bytes.find_byte(host, 0, host.len, ':')]
+    let site: Option<Cid> = if g.names.is_empty() { .None } else { g.named(bare) }
     let inner: Vec<u8> = path.to_vec()
-    let named: bool = false
+    let named: Option<str> = .None
+    if site is .Some(_) { named = .Some(std.text.ascii_lower_str(std.text.from_utf8_lossy(bare))) } else if g.options.subdomains.len() > 0 || path.len == 6 || std.bytes.find(host, 0, host.len, b".ip") != host.len {
+        match route(g.options.subdomains, g.names, host, slice_of(buf, req.outer_proto), path, slice_of(buf, req.query), format_of(buf, req) is .Raw | .Car) {
+            .Plain => {},
+            .Serve { root, name } => {
+                site = .Some(root.copy_of())
+                if !name.is_empty() { named = .Some(name) }
+            },
+            .Redirect { to } => {
+                g.counters.other += 1
+                plain(mut g, mut out, 301, ka, head_only, "text/plain; charset=utf-8", "Location: $to\r\n", b"")
+                return .Done
+            },
+            .Refuse { status, what } => return trouble(mut g, mut out, out.len(), status, ka, head_only, what),
+        }
+    }
     if site is .Some(c) {
         inner = std.bytes.of_str("/ipfs/${c.text()}")
         inner.push_bytes(path)
-        named = true
     } else if std.bytes.starts_with(path, b"/ipns/") {
         let end: u64 = std.bytes.find_byte(path, 6, path.len, '/')
         if g.named(path[6..end]) is .Some(c) {
             inner = std.bytes.of_str("/ipfs/${c.text()}")
             inner.push_bytes(path[end..])
-            named = true
+            named = .Some(std.text.from_utf8_lossy(path[6..end]))
         }
     }
     if !std.bytes.starts_with(inner, b"/ipfs/") {
@@ -300,8 +317,9 @@ priv fn clean_path(path: [u8]) -> Vec<u8> {
 
 /// `raw_path` starts with `/ipfs/`. If it is `named`, the client asked for a name, which may point to
 /// something else soon.
-priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, raw_path: [u8], named: bool, mut out: std.bytes.Bytes) -> Body
+priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, raw_path: [u8], name_asked: Option<str>, mut out: std.bytes.Bytes) -> Body
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, RepoError, NotHere, Corrupt, BadCid, BadPath } {
+    let named: bool = name_asked is .Some(_)
     let head_only: bool = req.method is .Head
     let ka: bool = req.keep_alive
     let query: [u8] = slice_of(buf, req.query)
@@ -326,9 +344,11 @@ priv fn answer(mut g: Gateway, store: Store, buf: [u8], req: Request, raw_path: 
     let c = way[way.len() - 1].copy_of()
     let roots: str = ""
     for w in way { roots.push(if roots.is_empty() { w.text() } else { ",${w.text()}" }) }
-    let uri: str = "ipfs://${Cid { version: 1, codec: root.codec, hash: root.copy_of().hash }.text()}"
+    let uri: str = if name_asked is .Some(n) { "ipns://$n" } else { "ipfs://${Cid { version: 1, codec: root.codec, hash: root.copy_of().hash }.text()}" }
     for i in 0..rest.len { if rest[i] == '/' { uri.push("/") } else { std.enc.push_percent_bytes(mut uri, rest[i..i + 1], .Component) } }
-    let common: str = "Ipfs-Uri: $uri\r\nX-Ipfs-Roots: $roots\r\n"
+    // A name without a dot means something else in every network.
+    let common: str = if name_asked is .Some(n) && !n.contains(".") && name_key(n) is .None { "" } else { "Ipfs-Uri: $uri\r\n" }
+    common.push("X-Ipfs-Roots: $roots\r\n")
     // The older header holds the path as it is, which only works without line breaks and the like.
     if !full.any({ b => b <= 32u8 || b >= 127u8 }) { common.push("X-Ipfs-Path: ${std.text.from_utf8_lossy(full)}\r\n") }
     let name = query_value(query, b"filename")

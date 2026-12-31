@@ -165,7 +165,7 @@ pub fn cmd_announce(mut store: Store, args: [str], id: Identity, url: str, index
     for t in a.rest { roots.push(if remove { parse_cid(t)? } else { target(store, t)? }) }
     if a.rest.len() == 0 {
         if remove { fail Usage { what: "announce --remove needs a CID" } }
-        for p in store.pins()? { roots.push(p.cid.copy_of()) }
+        for p in store.pins()? { if !roots.contains(p.cid) { roots.push(p.cid.copy_of()) } }
     }
     std.sys.Fs.make_dir_all("${store.dir}/ipni")?
     // The lock keeps two announcements from continuing the same chain twice.

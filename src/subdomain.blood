@@ -1,0 +1,143 @@
+/// The subdomain gateway: every CID gets a host name of its own, like `bafy….ipfs.example.com`. To a
+/// browser these are different sites, so one cannot read the cookies or the storage of another.
+namespace bloodipfs
+
+/// What to do with a request, judging by its host name.
+pub enum Route {
+    /// Nothing special.
+    Plain,
+    /// The path is below this CID. If a name led to it, that is its `ipns://` address.
+    Serve { root: Cid, name: str },
+    Redirect { to: str },
+    Refuse { status: u16, what: str },
+}
+
+/// What DNS allows between two dots.
+priv const LABEL: u64 = 63
+priv const TOO_LONG: str = "CID incompatible with DNS label length limit of 63"
+
+/// Puts a domain into a single label, so that one wildcard certificate covers it: `en.wiki-x.org`
+/// becomes `en-wiki--x-org`.
+pub fn inline_domain(name: str) -> str { name.replace("-", "--").replace(".", "-") }
+
+pub fn unfold_domain(label: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = label
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] != '-' { out.push_byte(b[i]) } else if i + 1 < b.len && b[i + 1] == '-' {
+            out.push_byte('-')
+            i += 1
+        } else { out.push_byte('.') }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Encodes what must not stand in a header, and leaves the rest as it was written.
+priv fn header_safe(path: [u8]) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..path.len {
+        let c: u8 = path[i]
+        if c > 32u8 && c < 127u8 && c != '"' && c != '<' && c != '>' && c != '\\' { continue }
+        out.push(std.text.from_utf8_lossy(path[from..i]))
+        std.enc.push_percent_bytes(mut out, path[i..i + 1], .Component)
+        from = i + 1
+    }
+    out.push(std.text.from_utf8_lossy(path[from..]))
+    out
+}
+
+/// The key a label stands for, also if it is spelled as a CID of something else.
+priv fn label_key(label: str) -> Option<Vec<u8>> {
+    if name_key(label) is .Some(k) { return .Some(move k) }
+    let c = (try parse_cid(label)).ok()?
+    let out: Vec<u8> = []
+    match c.hash {
+        .Sha256(d) => {
+            out.push_bytes(b"\x12\x20")
+            out.push_bytes(d.raw)
+        },
+        .Inline(v) => {
+            if v.len() > 42 { return .None }
+            out.push(0u8)
+            out.push(v.len().to_u8())
+            out.push_bytes(v)
+        },
+    }
+    .Some(move out)
+}
+
+/// The CID kept under a name or a key.
+priv fn find_name(names: Vec<(str, Cid)>, name: str, key: Option<Vec<u8>>) -> Option<Cid> {
+    for n in names {
+        if n.0 == name { return .Some(n.1.copy_of()) }
+        if key is .Some(k) { if name_key(n.0) is .Some(q) { if q == k { return .Some(n.1.copy_of()) } } }
+    }
+    .None
+}
+
+/// Finds the way for a request. `bases` are the domains that send visitors on to subdomains; those of
+/// `localhost` always work, but nobody is sent there. `direct` is a request whose answer no browser
+/// runs, like a raw block, which may as well be answered at once.
+pub fn route(bases: Vec<str>, names: Vec<(str, Cid)>, host_raw: [u8], proto: [u8], path: [u8], query: [u8], direct: bool) -> Route {
+    // `ipfs://` links that a browser hands over.
+    if std.bytes.eq(path, b"/ipfs/") || std.bytes.eq(path, b"/ipns/") {
+        if query_value(query, b"uri") is .Some(u) {
+            let kind: str = if u.starts_with("ipfs://") { "ipfs" } else if u.starts_with("ipns://") { "ipns" } else { return .Refuse { status: 400, what: "uri must start with ipfs:// or ipns://" } }
+            return .Redirect { to: "/$kind/${header_safe(std.bytes.of_str(u)[7..])}" }
+        }
+    }
+    let host: str = std.text.ascii_lower_str(std.text.from_utf8_lossy(host_raw))
+    if std.bytes.of_str(host).any({ c => !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '.' && c != '-' && c != ':' }) { return .Plain }
+    let bare: str = host[0..std.bytes.find_byte(host, 0, host.len(), ':')].clone()
+    let scheme: str = if same_word(proto, b"https") { "https" } else { "http" }
+    let local: bool = false
+    for i in 0..bases.len() + 1 {
+        let base: str = if i < bases.len() { bases[i].clone() } else { "localhost" }
+        if bare == base { return if i < bases.len() && !direct { to_subdomain(scheme, host, path, query) } else { .Plain } }
+        for kind in ["ipfs", "ipns"] {
+            let tail: str = ".$kind.$base"
+            if !bare.ends_with(tail) { continue }
+            let label: str = bare[0..bare.len() - tail.len()].clone()
+            if kind == "ipfs" {
+                if label.len() > LABEL { return .Refuse { status: 400, what: TOO_LONG } }
+                let c = parse_cid(label) catch { BadCid { why, .. } => return .Refuse { status: 400, what: "$why: $label" } }
+                return .Serve { root: move c, name: "" }
+            }
+            let key = label_key(label)
+            let name: str = if key is .Some(k) { name_text(k) } else if label.contains(".") { label.clone() } else { unfold_domain(label) }
+            if key is .Some(_) { if name != label {
+                let up: str = host[label.len()..].clone()
+                return .Redirect { to: "$scheme://$name$up${header_safe(path)}${query_part(query)}" }
+            } }
+            if find_name(names, name, key) is .Some(c) { return .Serve { root: move c, name } }
+            return .Refuse { status: 404, what: "$name is not here: bipfs fetch /ipns/$name" }
+        }
+    }
+    .Plain
+}
+
+priv fn query_part(query: [u8]) -> str { if query.len == 0 { "" } else { "?${header_safe(query)}" } }
+
+/// Where a path like `/ipfs/bafy…/a` lives when it has a subdomain.
+priv fn to_subdomain(scheme: str, host: str, path: [u8], query: [u8]) -> Route {
+    if !std.bytes.starts_with(path, b"/ipfs/") && !std.bytes.starts_with(path, b"/ipns/") { return .Plain }
+    let end: u64 = std.bytes.find_byte(path, 6, path.len, '/')
+    let id: str = std.text.from_utf8_lossy(path[6..end])
+    let rest: str = if end == path.len { "/" } else { header_safe(path[end..]) }
+    let after: str = "$host$rest${query_part(query)}"
+    if path[3] == 'f' {
+        let c = parse_cid(id) catch { BadCid { why, .. } => return .Refuse { status: 400, what: if id.len() > LABEL { TOO_LONG } else { "invalid path \"/ipfs/$id\": $why" } } }
+        let label: str = Cid { version: 1, codec: c.codec, hash: c.copy_of().hash }.text()
+        if label.len() > LABEL { return .Refuse { status: 400, what: TOO_LONG } }
+        return .Redirect { to: "$scheme://$label.ipfs.$after" }
+    }
+    let label: str = if label_key(id) is .Some(k) { name_text(k) } else if is_domain(id) { inline_domain(std.text.ascii_lower_str(id)) } else {
+        return .Refuse { status: 400, what: "invalid path \"/ipns/$id\"" }
+    }
+    // No room in one label: then as many as the domain has.
+    if label.len() > LABEL { label = std.text.ascii_lower_str(id) }
+    .Redirect { to: "$scheme://$label.ipns.$after" }
+}

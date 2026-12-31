@@ -27,13 +27,19 @@ priv fn Store.write_pins(s: Store, pins: Vec<Pin>) needs { std.sys.Fs } fails { 
     std.sys.Fs.write_durable("${s.dir}/pins", t, .Stable)?
 }
 
+/// Whether a name is one that people ask for, like `/ipns/example.com`. The same content may have
+/// several of them. Any other name is a note, and there is one per pin.
+priv fn is_address(name: str) -> bool { name.starts_with("/ipns/") }
+
+priv fn tidy_note(name: str) -> str { name.replace("\n", " ").replace("\r", " ") }
+
 /// Adds or renames a pin. The write lock must be held.
 pub fn Store.pin(s: Store, c: Cid, name: str) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
     let pins = s.pins()?
-    let clean: str = name.replace("\n", " ").replace("\r", " ")
+    let clean: str = tidy_note(name)
     for i in 0..pins.len() {
         if pins[i].cid == c {
-            if clean.is_empty() || pins[i].name == clean { return }
+            if clean.is_empty() || is_address(pins[i].name) || pins[i].name == clean { return }
             pins[i].name = clean
             return s.write_pins(pins)?
         }
@@ -45,15 +51,24 @@ pub fn Store.pin(s: Store, c: Cid, name: str) needs { std.sys.Fs } fails { std.s
 /// Gives `c` a name that belongs to one pin only, like `/ipns/example.com`. What had it before stays
 /// pinned without a name, or goes if `replace` is set. The write lock must be held.
 pub fn Store.pin_as(s: Store, c: Cid, name: str, replace: bool) needs { std.sys.Fs } fails { std.sys.IoError, RepoError } {
-    let pins = s.pins()?
-    let clean: str = name.replace("\n", " ").replace("\r", " ")
-    if replace { pins.retain({ p => p.cid == c || p.name != clean }) }
+    let clean: str = tidy_note(name)
+    let old = s.pins()?
+    let pins: Vec<Pin> = []
     let known: bool = false
-    for i in 0..pins.len() {
-        if pins[i].cid == c {
-            pins[i].name = clean.clone()
-            known = true
-        } else if pins[i].name == clean { pins[i].name = "" }
+    for p in old {
+        let one = Pin { cid: p.cid.copy_of(), name: p.name.clone() }
+        if one.cid == c {
+            // A note gives way to the new name. An address stays.
+            if one.name == clean || !is_address(one.name) {
+                if known { continue }
+                one.name = clean.clone()
+                known = true
+            }
+        } else if one.name == clean {
+            if replace || old.any({ q => q.cid == p.cid && q.name != clean }) { continue }
+            one.name = ""
+        }
+        pins.push(move one)
     }
     if !known { pins.push(Pin { cid: c.copy_of(), name: clean }) }
     s.write_pins(pins)?

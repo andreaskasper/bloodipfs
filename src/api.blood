@@ -245,7 +245,11 @@ priv fn Call.handle(mut c: Call, dir: str, id: Identity, mut begun: bool) needs 
         "/api/v0/pin/ls" => {
             let out: str = "{\"Keys\":{"
             let first: bool = true
+            let named: Vec<Cid> = []
             for p in store.pins()? {
+                // One entry per CID, whatever it is called besides.
+                if named.contains(p.cid) { continue }
+                named.push(p.cid.copy_of())
                 out.push("${if first { "" } else { "," }}\"${p.cid.text()}\":{\"Type\":\"recursive\",\"Name\":${json_text(p.name)}}")
                 first = false
             }

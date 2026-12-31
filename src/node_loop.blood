@@ -45,6 +45,7 @@ pub struct NodeOptions {
     pub gateway: Option<std.sys.SocketAddr>,
     pub swarm: Option<std.sys.SocketAddr>,
     pub trustless: bool = false,
+    pub subdomains: Vec<str> = [],
     pub max_conns: u64 = 1_000,
     pub max_peers: u64 = 256,
     /// Event loops for the gateway.
@@ -104,7 +105,7 @@ pub fn serve(mut store: Store, number: u64, common: Shared, options: NodeOptions
         poll: std.sys.Poll.open()?, clients: [], free: [], max_conns: std.num.max<u64>(options.max_conns / common.loops, 1), peers: [], free_peers: [],
         max_peers: std.num.max<u64>(options.max_peers / common.loops, 1), scratch: std.bytes.Bytes.with_capacity(65_536), accept_most: if common.loops == 1 { ACCEPT_BATCH } else { 2 },
         g: Gateway {
-            number, options: GatewayOptions { trustless: options.trustless }, counters: Counters {}, started_s: now_s, now_s, peers: PeerCounters {}, refreshed_ms: 0, id: move id, names: [], names_seen: 0,
+            number, options: GatewayOptions { trustless: options.trustless, subdomains: options.subdomains.map({ s => s.clone() }) }, counters: Counters {}, started_s: now_s, now_s, peers: PeerCounters {}, refreshed_ms: 0, id: move id, names: [], names_seen: 0,
         },
     }
     defer l.close_all()
